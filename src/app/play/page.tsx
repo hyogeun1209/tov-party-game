@@ -38,7 +38,7 @@ export default function PlayerMainPage() {
   const [emergency, setEmergency] = useState<EmergencyMissionDoc | null>(null);
   const [dismissedEmId, setDismissedEmId] = useState<string | null>(null);
   const [qrOpen, setQrOpen] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(0);
   const [toast, setToast] = useState('');
   const [votedTarget, setVotedTarget] = useState('');
 
@@ -51,6 +51,7 @@ export default function PlayerMainPage() {
     setUser(local);
     ensureFirebaseAuth();
 
+    const initTick = setTimeout(() => setNowMs(Date.now()), 0);
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
     const unsubs = [
       onSnapshot(doc(db, 'game_sessions', 'current'), (s) => {
@@ -74,6 +75,7 @@ export default function PlayerMainPage() {
       }),
     ];
     return () => {
+      clearTimeout(initTick);
       clearInterval(tick);
       unsubs.forEach((u) => u());
     };

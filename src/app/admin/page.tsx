@@ -23,7 +23,7 @@ export default function AdminPage() {
   const [items, setItems] = useState<Record<string, ItemDoc>>({});
   const [logs, setLogs] = useState<MatchLogDoc[]>([]);
   const [votes, setVotes] = useState<MvpVoteDoc[]>([]);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(0);
 
   useEffect(() => {
     const local = getLocalSession();
@@ -33,6 +33,7 @@ export default function AdminPage() {
     }
     ensureFirebaseAuth();
 
+    const initTick = setTimeout(() => setNowMs(Date.now()), 0);
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
     const unsubs = [
       onSnapshot(doc(db, 'game_sessions', 'current'), (s) => {
@@ -57,6 +58,7 @@ export default function AdminPage() {
       ),
     ];
     return () => {
+      clearTimeout(initTick);
       clearInterval(tick);
       unsubs.forEach((u) => u());
     };

@@ -8,7 +8,7 @@ const CHURCH_LNG = 127.1525;
 export const SEED_SESSION: GameSession = {
   title: '2027 TOV 청년부 팀 미션 파티',
   phase: 'PLAYING',
-  phaseEndsAt: Timestamp.fromMillis(Date.now() + 45 * 60 * 1000),
+  phaseEndsAt: null,
   cooldownMinutes: 5,
   proximityRadiusMeters: 20,
   churchLocation: { lat: CHURCH_LAT, lng: CHURCH_LNG, label: '성남 성결교회 본당' },
@@ -325,6 +325,7 @@ export async function seedInitialPartyData() {
   const batch = writeBatch(db);
   batch.set(doc(db, 'game_sessions', 'current'), {
     ...SEED_SESSION,
+    phaseEndsAt: Timestamp.fromMillis(Date.now() + 45 * 60 * 1000),
     updatedAt: serverTimestamp(),
   });
   SEED_ITEMS.forEach((item) => batch.set(doc(db, 'items', item.id), item));
@@ -340,7 +341,7 @@ export async function seedInitialPartyData() {
 export async function ensureSeedIfEmpty() {
   await setDoc(
     doc(db, 'game_sessions', 'current'),
-    { ...SEED_SESSION, updatedAt: serverTimestamp() },
+    { ...SEED_SESSION, phaseEndsAt: Timestamp.fromMillis(Date.now() + 45 * 60 * 1000), updatedAt: serverTimestamp() },
     { merge: true }
   );
 }

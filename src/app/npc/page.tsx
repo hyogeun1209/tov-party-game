@@ -16,7 +16,7 @@ export default function NpcPage() {
   const [teams, setTeams] = useState<TeamDoc[]>([]);
   const [cards, setCards] = useState<Record<string, GameCardDoc>>({});
   const [items, setItems] = useState<Record<string, ItemDoc>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(0);
 
   useEffect(() => {
     const local = getLocalSession();
@@ -28,6 +28,7 @@ export default function NpcPage() {
     ensureFirebaseAuth();
 
     const squadId = local.npcSquadId ?? 'npc_squad_1';
+    const initTick = setTimeout(() => setNowMs(Date.now()), 0);
     const tick = setInterval(() => setNowMs(Date.now()), 1000);
     const unsubs = [
       onSnapshot(doc(db, 'game_sessions', 'current'), (s) => {
@@ -51,6 +52,7 @@ export default function NpcPage() {
       }),
     ];
     return () => {
+      clearTimeout(initTick);
       clearInterval(tick);
       unsubs.forEach((u) => u());
     };
