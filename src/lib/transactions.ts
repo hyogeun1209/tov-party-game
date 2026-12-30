@@ -7,11 +7,14 @@ import {
   Timestamp,
 } from 'firebase/firestore';
 import { db } from './firebase';
+import { rollPairRewardTypes, rollSingleRewardType } from './rewards';
 import {
   EmergencyMissionDoc,
   GameSession,
   ItemDoc,
+  MissionRewardType,
   NpcSquadDoc,
+  TeamBuff,
   TeamDoc,
   TradeDoc,
 } from '@/types/game';
@@ -103,6 +106,7 @@ export async function startNpcEncounterTx(params: {
 
     const shuffled = [...squad.cardPoolIds].sort(() => Math.random() - 0.5);
     const drawnCardIds: [string, string] = [shuffled[0], shuffled[1]];
+    const drawnRewards = rollPairRewardTypes();
     const matchId = doc(collection(db, 'match_logs')).id;
 
     tx.update(squadRef, {
@@ -112,12 +116,14 @@ export async function startNpcEncounterTx(params: {
         teamId: params.teamId,
         teamName: params.teamName,
         drawnCardIds,
+        drawnRewards,
         selectedCardId: null,
+        selectedRewardType: null,
         lockedAt: null,
       },
     });
 
-    return { matchId, drawnCardIds };
+    return { matchId, drawnCardIds, drawnRewards };
   });
 }
 
@@ -133,11 +139,15 @@ export async function lockSelectedCardTx(npcSquadId: string, teamId: string, car
     if (squad.currentMatch.selectedCardId) {
       throw new Error('이미 게임 카드가 확정되었습니다.');
     }
-    if (!squad.currentMatch.drawnCardIds.includes(cardId)) {
+    const pickedIdx = squad.currentMatch.drawnCardIds.indexOf(cardId);
+    if (pickedIdx === -1) {
       throw new Error('추첨된 2장의 카드 중에서만 선택할 수 있습니다.');
     }
+    const pickedReward: MissionRewardType =
+      squad.currentMatch.drawnRewards?.[pickedIdx] ?? rollSingleRewardType();
     tx.update(squadRef, {
       'currentMatch.selectedCardId': cardId,
+      'currentMatch.selectedRewardType': pickedReward,
       'currentMatch.lockedAt': serverTimestamp(),
     });
   });
@@ -150,6 +160,7 @@ export async function completeMatchTx(params: {
   result: 'WIN' | 'LOSE' | 'DRAW';
   baseScoreDelta: number;
   grantedItemIds: string[];
+  grantedBuffs?: TeamBuff[];
   mvpMemberId: string | null;
   mvpMemberName: string | null;
   recordedBy: string;
@@ -182,6 +193,11 @@ export async function completeMatchTx(params: {
         return buff;
       })
       .filter((b) => b.remainingUses > 0);
+
+    // 새로 획득한 버프 아이템 추가
+    if (params.grantedBuffs?.length) {
+      updatedBuffs.push(...params.grantedBuffs);
+    }
 
     // 인벤토리 누적 (중복 조각도 보관)
     const nextInv = { ...(team.inventory ?? {}) };
@@ -700,6 +716,7 @@ export async function manualAssignMissionTx(params: {
   teamId: string;
   teamName: string;
   cardId: string;
+  rewardType?: MissionRewardType;
   ignoreCooldown?: boolean;
 }) {
   const squadRef = doc(db, 'npc_squads', params.npcSquadId);
@@ -726,6 +743,7 @@ export async function manualAssignMissionTx(params: {
     }
 
     const matchId = doc(collection(db, 'match_logs')).id;
+    const assignedReward: MissionRewardType = params.rewardType ?? rollSingleRewardType();
     tx.update(squadRef, {
       status: 'IN_MATCH',
       cooldownUntil: null,
@@ -734,10 +752,12 @@ export async function manualAssignMissionTx(params: {
         teamId: params.teamId,
         teamName: params.teamName,
         drawnCardIds: [params.cardId, params.cardId],
+        drawnRewards: [assignedReward, assignedReward],
         selectedCardId: params.cardId,
+        selectedRewardType: assignedReward,
         lockedAt: serverTimestamp(),
       },
     });
-    return { matchId };
+    return { matchId, rewardType: assignedReward };
   });
 }

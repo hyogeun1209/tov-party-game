@@ -9,6 +9,7 @@ import QrFallbackModal from '@/components/ar/QrFallbackModal';
 import EmergencyModal from '@/components/game/EmergencyModal';
 import { db, ensureFirebaseAuth } from '@/lib/firebase';
 import { formatCountdown } from '@/lib/geo';
+import { getRewardBadgeMeta } from '@/lib/rewards';
 import { calculateTeamScore } from '@/lib/scoring';
 import { clearLocalSession, getLocalSession } from '@/lib/session-store';
 import {
@@ -272,19 +273,30 @@ export default function PlayerMainPage() {
                     ? '👑 팀장님! 아래 2장 중 1장을 선택하면 연습 없이 즉시 시작합니다.'
                     : '⏳ 팀장이 2장의 게임 카드 중 1장을 고르고 있습니다...'}
                 </p>
-                <div className="grid grid-cols-1 gap-2">
-                  {activeNpcMatchSquad.currentMatch.drawnCardIds.map((cid) => {
+                <div className="grid grid-cols-1 gap-2.5">
+                  {activeNpcMatchSquad.currentMatch.drawnCardIds.map((cid, idx) => {
                     const card = cards[cid];
+                    const rewardType = activeNpcMatchSquad.currentMatch?.drawnRewards?.[idx];
+                    const rewardMeta = getRewardBadgeMeta(rewardType, card?.winReward.baseScore);
                     return (
                       <button
-                        key={cid}
+                        key={`${cid}_${idx}`}
                         type="button"
                         disabled={user.role !== 'captain'}
                         onClick={() => handleCaptainPick(cid)}
-                        className="rounded-2xl border-2 border-[#E8E2D0] bg-[#FDFBF5] p-3.5 text-left disabled:opacity-80 hover:border-[#3D8E96]"
+                        className="rounded-2xl border-2 border-[#E8E2D0] bg-[#FDFBF5] p-3.5 text-left disabled:opacity-85 hover:border-[#3D8E96] space-y-1.5 transition"
                       >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${rewardMeta.pillClass}`}>
+                            {rewardMeta.shortLabel}
+                          </span>
+                          <span className="text-[11px] font-bold text-[#8D9B9F]">
+                            ⏱ {card?.durationSec ?? 60}초
+                          </span>
+                        </div>
                         <p className="text-sm font-extrabold text-[#232F34]">{card?.title ?? cid}</p>
-                        <p className="mt-1 text-xs text-[#5F6F75]">{card?.summary}</p>
+                        <p className="text-xs text-[#5F6F75]">{card?.summary}</p>
+                        <p className="text-[11px] font-bold text-[#3D8E96]">{rewardMeta.detail}</p>
                       </button>
                     );
                   })}
@@ -293,12 +305,24 @@ export default function PlayerMainPage() {
             ) : (
               (() => {
                 const c = cards[activeNpcMatchSquad.currentMatch.selectedCardId];
+                const rewardMeta = getRewardBadgeMeta(
+                  activeNpcMatchSquad.currentMatch.selectedRewardType,
+                  c?.winReward.baseScore
+                );
                 return (
-                  <div className="rounded-2xl bg-[#E4F4F6] p-4 space-y-2">
-                    <span className="rounded-full bg-[#3D8E96] px-2.5 py-0.5 text-[10.5px] font-extrabold text-white">
-                      연습 없음 · 즉시 본게임!
-                    </span>
+                  <div className="rounded-2xl bg-[#E4F4F6] p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-full bg-[#3D8E96] px-2.5 py-0.5 text-[10.5px] font-extrabold text-white">
+                        연습 없음 · 즉시 본게임!
+                      </span>
+                      <span className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-extrabold ${rewardMeta.pillClass}`}>
+                        {rewardMeta.shortLabel}
+                      </span>
+                    </div>
                     <h3 className="text-base font-extrabold text-[#232F34]">{c?.title}</h3>
+                    <p className="rounded-xl bg-white/80 px-3 py-1.5 text-[11px] font-extrabold text-[#232F34]">
+                      🏆 승리 보상: {rewardMeta.detail}
+                    </p>
                     <ul className="list-disc pl-4 text-xs text-[#232F34] space-y-1">
                       {(c?.rules ?? []).map((r, i) => (
                         <li key={i}>{r}</li>

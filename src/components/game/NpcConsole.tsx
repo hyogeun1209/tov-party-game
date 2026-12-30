@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { doc, setDoc } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { formatCountdown } from '@/lib/geo';
+import { getRewardBadgeMeta, rollSingleRewardType } from '@/lib/rewards';
 import {
   cancelNpcMatchTx,
   completeMatchTx,
@@ -11,7 +12,7 @@ import {
   manualAssignMissionTx,
   startNpcEncounterTx,
 } from '@/lib/transactions';
-import { GameCardDoc, ItemDoc, NpcSquadDoc, TeamDoc } from '@/types/game';
+import { GameCardDoc, ItemDoc, MissionRewardType, NpcSquadDoc, TeamBuff, TeamDoc } from '@/types/game';
 
 interface Props {
   squad: NpcSquadDoc;
@@ -41,6 +42,11 @@ export default function NpcConsole({
   const [customScore, setCustomScore] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [pendingManualReward, setPendingManualReward] = useState<MissionRewardType>('SCORE_ONLY');
+
+  useEffect(() => {
+    setPendingManualReward(rollSingleRewardType());
+  }, []);
 
   const activeTeamId = manualTeamId || teams[0]?.id || '';
   const activeCardId = manualCardId || cardList[0]?.id || '';
@@ -95,14 +101,19 @@ export default function NpcConsole({
     setBusy(true);
     setNotice('');
     try {
+      const rewardMeta = getRewardBadgeMeta(pendingManualReward, c.winReward.baseScore);
       await manualAssignMissionTx({
         npcSquadId: squad.id,
         teamId: t.id,
         teamName: t.name,
         cardId: c.id,
+        rewardType: pendingManualReward,
         ignoreCooldown,
       });
-      setNotice(`🎯 [${t.name}]에 [${c.title}] 미션을 바로 부여했습니다! (팀원 화면에도 즉시 표시됨)`);
+      setNotice(
+        `🎯 [${t.name}]에 [${c.title}] 미션을 바로 부여했습니다! (승리 보상: ${rewardMeta.shortLabel})`
+      );
+      setPendingManualReward(rollSingleRewardType());
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '미션 부여 실패');
     } finally {
@@ -149,22 +160,58 @@ export default function NpcConsole({
     setBusy(true);
     setNotice('');
     try {
+      const rewardType: MissionRewardType = activeMatch.selectedRewardType ?? 'SET_ITEM';
       const grantedItemIds: string[] = [];
+      const grantedBuffs: TeamBuff[] = [];
       let baseScoreDelta = selectedCard.loseReward.baseScore;
+      const grantedNames: string[] = [];
+
+      const grantOneItem = (pickedItem: ItemDoc | undefined) => {
+        if (!pickedItem) return;
+        grantedNames.push(`${pickedItem.icon} ${pickedItem.name}`);
+        if (pickedItem.category === 'BUFF') {
+          grantedBuffs.push({
+            itemId: pickedItem.id,
+            name: pickedItem.name,
+            multiplier: pickedItem.buffMultiplier ?? 2,
+            remainingUses: 1,
+          });
+        } else {
+          grantedItemIds.push(pickedItem.id);
+        }
+      };
 
       if (result === 'WIN') {
-        baseScoreDelta = selectedCard.winReward.baseScore;
         if (customItemId) {
-          grantedItemIds.push(customItemId);
-        } else if (selectedCard.winReward.randomSetPiecePool?.length) {
-          const pool = selectedCard.winReward.randomSetPiecePool;
-          grantedItemIds.push(pool[Math.floor(Math.random() * pool.length)]);
-        }
-        if (selectedCard.winReward.guaranteedItemIds?.length) {
-          grantedItemIds.push(...selectedCard.winReward.guaranteedItemIds);
+          // NPC가 수동으로 아이템을 지정한 경우
+          baseScoreDelta = rewardType === 'SCORE_ONLY' ? selectedCard.winReward.baseScore : 0;
+          grantOneItem(items[customItemId]);
+        } else if (rewardType === 'SCORE_ONLY') {
+          // 1. 점수만 부여
+          baseScoreDelta = selectedCard.winReward.baseScore;
+        } else if (rewardType === 'NORMAL_ITEM') {
+          // 2. 일반/버프 아이템 획득
+          baseScoreDelta = 0;
+          const normalPool = Object.values(items).filter(
+            (it) => it.category === 'NORMAL' || it.category === 'BUFF'
+          );
+          if (normalPool.length > 0) {
+            grantOneItem(normalPool[Math.floor(Math.random() * normalPool.length)]);
+          }
+        } else {
+          // 3. 세트 아이템 획득
+          baseScoreDelta = 0;
+          const cardSetPool = (selectedCard.winReward.randomSetPiecePool ?? [])
+            .map((id) => items[id])
+            .filter(Boolean);
+          const fallbackSetPool = Object.values(items).filter((it) => it.category === 'SET_PIECE');
+          const pool = cardSetPool.length > 0 ? cardSetPool : fallbackSetPool;
+          if (pool.length > 0) {
+            grantOneItem(pool[Math.floor(Math.random() * pool.length)]);
+          }
         }
       } else if (result === 'DRAW') {
-        baseScoreDelta = Math.round(selectedCard.winReward.baseScore * 0.6);
+        baseScoreDelta = Math.round(selectedCard.winReward.baseScore * 0.5);
       }
 
       if (customScore.trim() !== '' && !Number.isNaN(Number(customScore))) {
@@ -178,6 +225,7 @@ export default function NpcConsole({
         result,
         baseScoreDelta,
         grantedItemIds,
+        grantedBuffs,
         mvpMemberId: mvpMember?.memberId ?? null,
         mvpMemberName: mvpMember?.name ?? null,
         recordedBy: staffName,
@@ -187,10 +235,13 @@ export default function NpcConsole({
       setSelectedMvpId('');
       setCustomItemId('');
       setCustomScore('');
+      setPendingManualReward(rollSingleRewardType());
       setNotice(
-        `🎉 정산 완료! [${activeMatch.teamName}] +${baseScoreDelta}점${
-          grantedItemIds.length ? ` · 아이템 ${grantedItemIds.length}개 지급` : ''
-        } → [${activeMatch.teamName}] 5분 재접근 쿨타임 시작! (다른 팀은 바로 가능)`
+        `🎉 정산 완료! [${activeMatch.teamName}] ${
+          baseScoreDelta > 0 ? `+${baseScoreDelta}점` : ''
+        }${baseScoreDelta > 0 && grantedNames.length ? ' · ' : ''}${
+          grantedNames.length ? `획득: ${grantedNames.join(', ')}` : baseScoreDelta === 0 ? '보상 없음' : ''
+        } → [${activeMatch.teamName}] 5분 재접근 쿨타임 시작!`
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '결과 저장 실패');
@@ -294,12 +345,15 @@ export default function NpcConsole({
               <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">2. 부여할 미션 선택</label>
               <select
                 value={activeCardId}
-                onChange={(e) => setManualCardId(e.target.value)}
+                onChange={(e) => {
+                  setManualCardId(e.target.value);
+                  setPendingManualReward(rollSingleRewardType());
+                }}
                 className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2.5 text-xs font-extrabold"
               >
                 {cardList.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.title} (승리 +{c.winReward.baseScore}점 · {c.durationSec}초)
+                    {c.title} ({c.durationSec}초)
                   </option>
                 ))}
               </select>
@@ -309,6 +363,30 @@ export default function NpcConsole({
                 </p>
               )}
             </div>
+
+            {/* 랜덤 배정된 이번 미션 승리 보상 미리보기 */}
+            {(() => {
+              const previewMeta = getRewardBadgeMeta(
+                pendingManualReward,
+                cards[activeCardId]?.winReward.baseScore
+              );
+              return (
+                <div className={`rounded-2xl border p-3 flex items-center justify-between gap-2 ${previewMeta.boxClass}`}>
+                  <div className="min-w-0">
+                    <p className="text-[10.5px] font-bold opacity-80">🎲 이번 미션 랜덤 승리 보상</p>
+                    <p className="text-xs font-extrabold mt-0.5">{previewMeta.shortLabel}</p>
+                    <p className="text-[10.5px] opacity-90 mt-0.5">{previewMeta.detail}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPendingManualReward(rollSingleRewardType())}
+                    className="shrink-0 rounded-xl bg-white/90 px-2.5 py-1.5 text-[11px] font-extrabold text-[#232F34] shadow-sm border border-black/10 active:scale-95"
+                  >
+                    🎲 다시 뽑기
+                  </button>
+                </div>
+              );
+            })()}
 
             <label className="inline-flex items-center gap-2 text-xs font-bold text-[#5F6F75] cursor-pointer">
               <input
@@ -369,18 +447,25 @@ export default function NpcConsole({
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {activeMatch.drawnCardIds.map((cid, idx) => {
                   const c = cards[cid];
+                  const rMeta = getRewardBadgeMeta(
+                    activeMatch.drawnRewards?.[idx],
+                    c?.winReward.baseScore
+                  );
                   return (
                     <button
                       key={`${cid}_${idx}`}
                       type="button"
                       disabled={busy}
                       onClick={() => handleForceSelectCard(cid)}
-                      className="rounded-2xl border-2 border-[#E8E2D0] bg-[#FDFBF5] p-3.5 text-left hover:border-[#3D8E96] transition"
+                      className="rounded-2xl border-2 border-[#E8E2D0] bg-[#FDFBF5] p-3.5 text-left hover:border-[#3D8E96] space-y-1.5 transition"
                     >
+                      <span className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10.5px] font-extrabold ${rMeta.pillClass}`}>
+                        {rMeta.shortLabel}
+                      </span>
                       <p className="text-sm font-extrabold text-[#232F34]">{c?.title ?? cid}</p>
-                      <p className="mt-1 text-xs text-[#5F6F75]">{c?.summary}</p>
-                      <p className="mt-2 text-[11px] font-extrabold text-[#3D8E96]">
-                        승리 +{c?.winReward.baseScore}점 · 이 카드로 확정 →
+                      <p className="text-xs text-[#5F6F75]">{c?.summary}</p>
+                      <p className="text-[11px] font-extrabold text-[#3D8E96]">
+                        {rMeta.detail} · 확정 →
                       </p>
                     </button>
                   );
@@ -389,18 +474,34 @@ export default function NpcConsole({
             </div>
           ) : (
             <div className="space-y-4">
-              <div className="rounded-2xl bg-[#E4F4F6] p-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-extrabold text-[#3D8E96]">🔒 부여된 본게임 (연습 없음!)</span>
-                  <span className="text-xs font-bold text-[#232F34]">⏱ {selectedCard.durationSec}초</span>
-                </div>
-                <h4 className="text-base font-extrabold text-[#232F34]">{selectedCard.title}</h4>
-                <ul className="list-disc pl-4 text-xs text-[#232F34] space-y-1">
-                  {selectedCard.rules.map((r, i) => (
-                    <li key={i}>{r}</li>
-                  ))}
-                </ul>
-              </div>
+              {(() => {
+                const lockedRewardMeta = getRewardBadgeMeta(
+                  activeMatch.selectedRewardType,
+                  selectedCard.winReward.baseScore
+                );
+                return (
+                  <div className="rounded-2xl bg-[#E4F4F6] p-4 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-extrabold text-[#3D8E96]">🔒 부여된 본게임 (연습 없음!)</span>
+                        <span className={`rounded-full px-2.5 py-0.5 text-[10.5px] font-extrabold ${lockedRewardMeta.pillClass}`}>
+                          {lockedRewardMeta.shortLabel}
+                        </span>
+                      </div>
+                      <span className="text-xs font-bold text-[#232F34]">⏱ {selectedCard.durationSec}초</span>
+                    </div>
+                    <h4 className="text-base font-extrabold text-[#232F34]">{selectedCard.title}</h4>
+                    <p className="rounded-xl bg-white/80 px-3 py-1.5 text-[11px] font-extrabold text-[#232F34]">
+                      🏆 승리 시 지급: {lockedRewardMeta.detail}
+                    </p>
+                    <ul className="list-disc pl-4 text-xs text-[#232F34] space-y-1">
+                      {selectedCard.rules.map((r, i) => (
+                        <li key={i}>{r}</li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <div>
@@ -412,7 +513,7 @@ export default function NpcConsole({
                     onChange={(e) => setCustomItemId(e.target.value)}
                     className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-2.5 py-2 text-xs font-bold"
                   >
-                    <option value="">🎲 랜덤 세트 조각</option>
+                    <option value="">✨ 확정된 랜덤 보상대로 자동 지급</option>
                     {Object.values(items).map((it) => (
                       <option key={it.id} value={it.id}>
                         {it.icon} {it.name}
@@ -429,7 +530,7 @@ export default function NpcConsole({
                     type="number"
                     value={customScore}
                     onChange={(e) => setCustomScore(e.target.value)}
-                    placeholder={`기본 승 ${selectedCard.winReward.baseScore}`}
+                    placeholder={activeMatch.selectedRewardType === 'SCORE_ONLY' ? `자동 +${selectedCard.winReward.baseScore}점` : '자동 0점 (아이템 지급)'}
                     className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-2.5 py-2 text-xs font-bold"
                   />
                 </div>

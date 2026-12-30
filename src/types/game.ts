@@ -2,6 +2,7 @@ import { Timestamp } from 'firebase/firestore';
 
 export type UserRole = 'player' | 'captain' | 'npc' | 'admin';
 export type GamePhase = 'LOBBY' | 'PLAYING' | 'BREAK' | 'SETTLEMENT' | 'FINISHED';
+export type MissionRewardType = 'SCORE_ONLY' | 'NORMAL_ITEM' | 'SET_ITEM';
 
 export interface LocalUserSession {
   memberId: string;
@@ -62,7 +63,9 @@ export interface CurrentMatchState {
   teamId: string;
   teamName: string;
   drawnCardIds: [string, string];
+  drawnRewards?: [MissionRewardType, MissionRewardType];
   selectedCardId: string | null;
+  selectedRewardType?: MissionRewardType | null;
   lockedAt: Timestamp | null;
 }
 
