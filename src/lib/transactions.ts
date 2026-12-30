@@ -1,0 +1,446 @@
+import {
+  collection,
+  doc,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+} from 'firebase/firestore';
+import { db } from './firebase';
+import {
+  EmergencyMissionDoc,
+  GameSession,
+  ItemDoc,
+  NpcSquadDoc,
+  TeamDoc,
+  TradeDoc,
+} from '@/types/game';
+
+/** 0. 팀 멤버 등록 (중복 방지) */
+export async function joinTeamRosterTx(params: {
+  teamId: string;
+  memberId: string;
+  name: string;
+  role: 'player' | 'captain';
+}) {
+  const teamRef = doc(db, 'teams', params.teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) throw new Error('팀 정보를 찾을 수 없습니다.');
+    const team = snap.data() as TeamDoc;
+    const members = [...(team.members ?? [])];
+    const existingIdx = members.findIndex((m) => m.name === params.name);
+    if (existingIdx >= 0) {
+      members[existingIdx] = { ...members[existingIdx], role: params.role };
+      tx.update(teamRef, { members, updatedAt: serverTimestamp() });
+      return members[existingIdx].memberId;
+    }
+    members.push({
+      memberId: params.memberId,
+      name: params.name,
+      role: params.role,
+      mvpVotesReceived: 0,
+      contributedScore: 0,
+    });
+    tx.update(teamRef, { members, updatedAt: serverTimestamp() });
+    return params.memberId;
+  });
+}
+
+/** 1. NPC 조 발견 → 랜덤 2장 추첨 & 진입 (5분 공유 쿨타임 + 중복 진입 차단) */
+export async function startNpcEncounterTx(params: {
+  npcSquadId: string;
+  teamId: string;
+  teamName: string;
+  qrToken?: string;
+  bypassQrCheck?: boolean;
+}) {
+  const sessionRef = doc(db, 'game_sessions', 'current');
+  const squadRef = doc(db, 'npc_squads', params.npcSquadId);
+
+  return runTransaction(db, async (tx) => {
+    const [sessionSnap, squadSnap] = await Promise.all([tx.get(sessionRef), tx.get(squadRef)]);
+    if (!sessionSnap.exists() || !squadSnap.exists()) {
+      throw new Error('게임 세션 또는 NPC 조 정보를 찾을 수 없습니다.');
+    }
+
+    const session = sessionSnap.data() as GameSession;
+    const squad = squadSnap.data() as NpcSquadDoc;
+
+    if (session.phase !== 'PLAYING') {
+      throw new Error('현재는 본 게임 진행 시간이 아닙니다. (대기/쉬는 시간)');
+    }
+
+    if (!params.bypassQrCheck && params.qrToken && squad.qrToken !== params.qrToken.trim()) {
+      throw new Error('유효하지 않은 NPC 체크인 코드입니다.');
+    }
+
+    if (squad.status === 'IN_MATCH' && squad.currentMatch?.teamId !== params.teamId) {
+      throw new Error(`현재 [${squad.currentMatch?.teamName}]이(가) 미션을 진행 중입니다.`);
+    }
+
+    // 이미 내 팀이 진입해 있으면 기존 매치 반환
+    if (squad.status === 'IN_MATCH' && squad.currentMatch?.teamId === params.teamId) {
+      return {
+        matchId: squad.currentMatch.matchId,
+        drawnCardIds: squad.currentMatch.drawnCardIds,
+      };
+    }
+
+    const nowMs = Date.now();
+    const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
+    if (cooldownMs > nowMs) {
+      const remainSec = Math.ceil((cooldownMs - nowMs) / 1000);
+      const min = Math.floor(remainSec / 60);
+      const sec = remainSec % 60;
+      throw new Error(`NPC 조 쿨타임 대기 중입니다. (${min}분 ${sec}초 남음)`);
+    }
+
+    if (squad.lastTeamId === params.teamId) {
+      throw new Error('직전에 이용한 NPC 조입니다. 다른 NPC 조를 먼저 찾아주세요!');
+    }
+
+    if (!squad.cardPoolIds || squad.cardPoolIds.length < 2) {
+      throw new Error('NPC 조에 등록된 게임 카드가 2장 미만입니다.');
+    }
+
+    const shuffled = [...squad.cardPoolIds].sort(() => Math.random() - 0.5);
+    const drawnCardIds: [string, string] = [shuffled[0], shuffled[1]];
+    const matchId = doc(collection(db, 'match_logs')).id;
+
+    tx.update(squadRef, {
+      status: 'IN_MATCH',
+      currentMatch: {
+        matchId,
+        teamId: params.teamId,
+        teamName: params.teamName,
+        drawnCardIds,
+        selectedCardId: null,
+        lockedAt: null,
+      },
+    });
+
+    return { matchId, drawnCardIds };
+  });
+}
+
+/** 2. 팀장이 2장 중 1장 확정 (잠금 후 변경 불가 → 연습 없이 즉시 본게임) */
+export async function lockSelectedCardTx(npcSquadId: string, teamId: string, cardId: string) {
+  const squadRef = doc(db, 'npc_squads', npcSquadId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(squadRef);
+    const squad = snap.data() as NpcSquadDoc;
+    if (!squad?.currentMatch || squad.currentMatch.teamId !== teamId) {
+      throw new Error('현재 매치의 선택 권한이 없습니다.');
+    }
+    if (squad.currentMatch.selectedCardId) {
+      throw new Error('이미 게임 카드가 확정되었습니다.');
+    }
+    if (!squad.currentMatch.drawnCardIds.includes(cardId)) {
+      throw new Error('추첨된 2장의 카드 중에서만 선택할 수 있습니다.');
+    }
+    tx.update(squadRef, {
+      'currentMatch.selectedCardId': cardId,
+      'currentMatch.lockedAt': serverTimestamp(),
+    });
+  });
+}
+
+/** 3. NPC 결과 확정 → 점수/아이템 지급 + 5분 공유 쿨타임 + 활약 팀원 기여점수 반영 */
+export async function completeMatchTx(params: {
+  npcSquadId: string;
+  cardTitle: string;
+  result: 'WIN' | 'LOSE' | 'DRAW';
+  baseScoreDelta: number;
+  grantedItemIds: string[];
+  mvpMemberId: string | null;
+  mvpMemberName: string | null;
+  recordedBy: string;
+  cooldownMinutes?: number;
+}) {
+  const squadRef = doc(db, 'npc_squads', params.npcSquadId);
+  const cooldownMs = (params.cooldownMinutes ?? 5) * 60 * 1000;
+
+  return runTransaction(db, async (tx) => {
+    const squadSnap = await tx.get(squadRef);
+    const squad = squadSnap.data() as NpcSquadDoc;
+    if (!squad?.currentMatch || !squad.currentMatch.selectedCardId) {
+      throw new Error('확정된 진행 중 매치가 없습니다.');
+    }
+
+    const { matchId, teamId, teamName, selectedCardId } = squad.currentMatch;
+    const teamRef = doc(db, 'teams', teamId);
+    const teamSnap = await tx.get(teamRef);
+    if (!teamSnap.exists()) throw new Error('팀 정보를 찾을 수 없습니다.');
+    const team = teamSnap.data() as TeamDoc;
+
+    // 점수 버프 소비 및 계산
+    let scoreDelta = params.baseScoreDelta;
+    const updatedBuffs = (team.activeBuffs ?? [])
+      .map((buff) => {
+        if (buff.remainingUses > 0 && scoreDelta > 0) {
+          scoreDelta = Math.round(scoreDelta * buff.multiplier);
+          return { ...buff, remainingUses: buff.remainingUses - 1 };
+        }
+        return buff;
+      })
+      .filter((b) => b.remainingUses > 0);
+
+    // 인벤토리 누적 (중복 조각도 보관)
+    const nextInv = { ...(team.inventory ?? {}) };
+    params.grantedItemIds.forEach((id) => {
+      nextInv[id] = (nextInv[id] ?? 0) + 1;
+    });
+
+    // 매치 활약 팀원 기여점수 누적
+    const updatedMembers = (team.members ?? []).map((m) =>
+      params.mvpMemberId && m.memberId === params.mvpMemberId
+        ? { ...m, contributedScore: (m.contributedScore ?? 0) + Math.max(10, scoreDelta) }
+        : m
+    );
+
+    tx.update(teamRef, {
+      baseScore: (team.baseScore ?? 0) + scoreDelta,
+      inventory: nextInv,
+      activeBuffs: updatedBuffs,
+      members: updatedMembers,
+      updatedAt: serverTimestamp(),
+    });
+
+    tx.update(squadRef, {
+      status: 'COOLDOWN',
+      currentMatch: null,
+      cooldownUntil: Timestamp.fromMillis(Date.now() + cooldownMs),
+      lastTeamId: teamId,
+    });
+
+    tx.set(doc(db, 'match_logs', matchId), {
+      id: matchId,
+      npcSquadId: params.npcSquadId,
+      npcSquadName: squad.name,
+      teamId,
+      teamName,
+      cardId: selectedCardId,
+      cardTitle: params.cardTitle,
+      result: params.result,
+      scoreDelta,
+      grantedItemIds: params.grantedItemIds,
+      mvpMemberId: params.mvpMemberId,
+      mvpMemberName: params.mvpMemberName,
+      recordedBy: params.recordedBy,
+      createdAt: serverTimestamp(),
+    });
+  });
+}
+
+/** NPC 매치 강제 취소 (현장 오류 복구용) */
+export async function cancelNpcMatchTx(npcSquadId: string) {
+  const squadRef = doc(db, 'npc_squads', npcSquadId);
+  return runTransaction(db, async (tx) => {
+    tx.update(squadRef, {
+      status: 'AVAILABLE',
+      currentMatch: null,
+    });
+  });
+}
+
+/** 4-1. 쉬는 시간(BREAK) 거래 요청 생성 */
+export async function createTradeTx(params: {
+  type: 'SWAP' | 'BUY';
+  fromTeamId: string;
+  fromTeamName: string;
+  toTeamId: string;
+  toTeamName: string;
+  offerItemId: string | null;
+  offerPoints: number;
+  requestItemId: string;
+}) {
+  const sessionRef = doc(db, 'game_sessions', 'current');
+  const fromRef = doc(db, 'teams', params.fromTeamId);
+  const toRef = doc(db, 'teams', params.toTeamId);
+  const tradeRef = doc(collection(db, 'trades'));
+
+  return runTransaction(db, async (tx) => {
+    const [sessionSnap, fromSnap, toSnap] = await Promise.all([
+      tx.get(sessionRef),
+      tx.get(fromRef),
+      tx.get(toRef),
+    ]);
+    const session = sessionSnap.data() as GameSession;
+    if (session?.phase !== 'BREAK') {
+      throw new Error('거래는 중간 쉬는 시간(교회 복귀 시간)에만 생성할 수 있습니다.');
+    }
+    const fromTeam = fromSnap.data() as TeamDoc;
+    const toTeam = toSnap.data() as TeamDoc;
+
+    if ((toTeam.inventory?.[params.requestItemId] ?? 0) < 1) {
+      throw new Error('상대 팀이 해당 아이템을 보유하고 있지 않습니다.');
+    }
+    if (params.type === 'SWAP') {
+      if (!params.offerItemId || (fromTeam.inventory?.[params.offerItemId] ?? 0) < 1) {
+        throw new Error('제안할 내 팀 아이템이 부족합니다.');
+      }
+    } else if (params.offerPoints <= 0 || (fromTeam.baseScore ?? 0) < params.offerPoints) {
+      throw new Error('구매에 필요한 내 팀 기본 점수가 부족합니다.');
+    }
+
+    tx.set(tradeRef, {
+      id: tradeRef.id,
+      ...params,
+      status: 'PENDING',
+      createdAt: serverTimestamp(),
+      resolvedAt: null,
+    });
+    return tradeRef.id;
+  });
+}
+
+/** 4-2. 쉬는 시간(BREAK) 거래 수락 */
+export async function acceptTradeTx(tradeId: string, acceptingTeamId: string) {
+  const sessionRef = doc(db, 'game_sessions', 'current');
+  const tradeRef = doc(db, 'trades', tradeId);
+
+  return runTransaction(db, async (tx) => {
+    const [sessionSnap, tradeSnap] = await Promise.all([tx.get(sessionRef), tx.get(tradeRef)]);
+    const session = sessionSnap.data() as GameSession;
+    const trade = tradeSnap.data() as TradeDoc;
+
+    if (session?.phase !== 'BREAK') {
+      throw new Error('거래소는 중간 쉬는 시간(교회 복귀 시간)에만 이용할 수 있습니다.');
+    }
+    if (!trade || trade.status !== 'PENDING') {
+      throw new Error('이미 처리되었거나 만료된 거래 요청입니다.');
+    }
+    if (trade.toTeamId !== acceptingTeamId) {
+      throw new Error('거래 대상 팀만 수락할 수 있습니다.');
+    }
+
+    const fromRef = doc(db, 'teams', trade.fromTeamId);
+    const toRef = doc(db, 'teams', trade.toTeamId);
+    const [fromSnap, toSnap] = await Promise.all([tx.get(fromRef), tx.get(toRef)]);
+    const fromTeam = fromSnap.data() as TeamDoc;
+    const toTeam = toSnap.data() as TeamDoc;
+
+    const fromInv = { ...(fromTeam.inventory ?? {}) };
+    const toInv = { ...(toTeam.inventory ?? {}) };
+
+    if ((toInv[trade.requestItemId] ?? 0) < 1) {
+      throw new Error('상대 팀이 요청한 아이템을 더 이상 보유하고 있지 않습니다.');
+    }
+
+    let fromScore = fromTeam.baseScore ?? 0;
+    let toScore = toTeam.baseScore ?? 0;
+
+    if (trade.type === 'SWAP') {
+      if (!trade.offerItemId || (fromInv[trade.offerItemId] ?? 0) < 1) {
+        throw new Error('제안한 팀의 아이템 수량이 부족합니다.');
+      }
+      fromInv[trade.offerItemId] -= 1;
+      toInv[trade.offerItemId] = (toInv[trade.offerItemId] ?? 0) + 1;
+    } else {
+      if (trade.offerPoints <= 0 || fromScore < trade.offerPoints) {
+        throw new Error('제안한 팀의 기본 점수가 부족합니다.');
+      }
+      fromScore -= trade.offerPoints;
+      toScore += trade.offerPoints;
+    }
+
+    toInv[trade.requestItemId] -= 1;
+    fromInv[trade.requestItemId] = (fromInv[trade.requestItemId] ?? 0) + 1;
+
+    tx.update(fromRef, { baseScore: fromScore, inventory: fromInv, updatedAt: serverTimestamp() });
+    tx.update(toRef, { baseScore: toScore, inventory: toInv, updatedAt: serverTimestamp() });
+    tx.update(tradeRef, { status: 'ACCEPTED', resolvedAt: serverTimestamp() });
+  });
+}
+
+export async function rejectTradeTx(tradeId: string) {
+  await setDoc(
+    doc(db, 'trades', tradeId),
+    { status: 'REJECTED', resolvedAt: serverTimestamp() },
+    { merge: true }
+  );
+}
+
+/** 5. 긴급 특별 미션 ("목사님의 긴급 호출!!") 클리어 인증 */
+export async function claimEmergencyMissionTx(params: {
+  missionId: string;
+  teamId: string;
+  code: string;
+  rewardItem?: ItemDoc | null;
+}) {
+  const missionRef = doc(db, 'emergency_missions', params.missionId);
+  const teamRef = doc(db, 'teams', params.teamId);
+
+  return runTransaction(db, async (tx) => {
+    const [mSnap, tSnap] = await Promise.all([tx.get(missionRef), tx.get(teamRef)]);
+    if (!mSnap.exists() || !tSnap.exists()) throw new Error('긴급 미션 또는 팀 정보가 없습니다.');
+    const mission = mSnap.data() as EmergencyMissionDoc;
+    const team = tSnap.data() as TeamDoc;
+
+    if (!mission.active || mission.expiresAt.toMillis() < Date.now()) {
+      throw new Error('긴급 미션 제한 시간이 종료되었습니다.');
+    }
+    if (mission.verificationCode.trim() !== params.code.trim()) {
+      throw new Error('확인 코드가 일치하지 않습니다.');
+    }
+    if ((mission.completedTeamIds ?? []).includes(params.teamId)) {
+      throw new Error('이미 긴급 미션 보상을 수령한 팀입니다!');
+    }
+
+    const nextInv = { ...(team.inventory ?? {}) };
+    const nextBuffs = [...(team.activeBuffs ?? [])];
+
+    if (mission.rewardItemId && params.rewardItem) {
+      if (params.rewardItem.category === 'BUFF') {
+        nextBuffs.push({
+          itemId: params.rewardItem.id,
+          name: params.rewardItem.name,
+          multiplier: params.rewardItem.buffMultiplier ?? 1.5,
+          remainingUses: 1,
+        });
+      } else {
+        nextInv[mission.rewardItemId] = (nextInv[mission.rewardItemId] ?? 0) + 1;
+      }
+    }
+
+    tx.update(missionRef, {
+      completedTeamIds: [...(mission.completedTeamIds ?? []), params.teamId],
+    });
+    tx.update(teamRef, {
+      baseScore: (team.baseScore ?? 0) + (mission.rewardScore ?? 0),
+      inventory: nextInv,
+      activeBuffs: nextBuffs,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+/** 6. 쉬는 시간 미니게임 보너스 점수 수동 지급 (관리자용) */
+export async function grantBonusPointsTx(teamId: string, delta: number) {
+  const teamRef = doc(db, 'teams', teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) throw new Error('팀이 없습니다.');
+    const team = snap.data() as TeamDoc;
+    tx.update(teamRef, {
+      baseScore: Math.max(0, (team.baseScore ?? 0) + delta),
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+/** 7. MVP 투표 (1인 1표) */
+export async function castMvpVote(params: {
+  voterMemberId: string;
+  voterName: string;
+  targetTeamId: string;
+  targetMemberId: string;
+  targetMemberName: string;
+}) {
+  await setDoc(doc(db, 'mvp_votes', params.voterMemberId), {
+    id: params.voterMemberId,
+    ...params,
+    createdAt: serverTimestamp(),
+  });
+}
