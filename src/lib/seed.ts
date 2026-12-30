@@ -233,6 +233,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
     status: 'AVAILABLE',
     currentMatch: null,
     cooldownUntil: null,
+    teamCooldowns: {},
     lastTeamId: null,
   },
   {
@@ -245,6 +246,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
     status: 'AVAILABLE',
     currentMatch: null,
     cooldownUntil: null,
+    teamCooldowns: {},
     lastTeamId: null,
   },
   {
@@ -257,6 +259,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
     status: 'AVAILABLE',
     currentMatch: null,
     cooldownUntil: null,
+    teamCooldowns: {},
     lastTeamId: null,
   },
   {
@@ -269,6 +272,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
     status: 'AVAILABLE',
     currentMatch: null,
     cooldownUntil: null,
+    teamCooldowns: {},
     lastTeamId: null,
   },
 ];

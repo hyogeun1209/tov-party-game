@@ -12,6 +12,7 @@ import { NpcSquadDoc } from '@/types/game';
 
 interface Props {
   squads: NpcSquadDoc[];
+  myTeamId: string;
   proximityRadius: number;
   nowMs: number;
   onCheckInClick: (squad: NpcSquadDoc) => void;
@@ -24,6 +25,7 @@ type OrientationEventWithCompass = DeviceOrientationEvent & {
 
 export default function CameraRadarView({
   squads,
+  myTeamId,
   proximityRadius,
   nowMs,
   onCheckInClick,
@@ -135,7 +137,8 @@ export default function CameraRadarView({
 
   const trackedList = useMemo(() => {
     return squads.map((sq) => {
-      const cooldownMs = sq.cooldownUntil ? sq.cooldownUntil.toMillis() : 0;
+      const teamCooldownTs = myTeamId ? sq.teamCooldowns?.[myTeamId] : null;
+      const cooldownMs = teamCooldownTs ? teamCooldownTs.toMillis() : 0;
       const isCooling = cooldownMs > nowMs;
       if (!coords) {
         return {
@@ -162,10 +165,10 @@ export default function CameraRadarView({
         cooldownText: formatCountdown(cooldownMs, nowMs),
       };
     });
-  }, [squads, coords, heading, proximityRadius, nowMs]);
+  }, [squads, myTeamId, coords, heading, proximityRadius, nowMs]);
 
   const target = trackedList.find((t) => t.sq.id === activeSelectedId) ?? trackedList[0];
-  const nearbySquad = trackedList.find((t) => t.isNearby);
+  const nearbySquad = trackedList.find((t) => t.isNearby && !t.isCooling);
 
   return (
     <div className="relative h-[66dvh] min-h-[470px] w-full overflow-hidden rounded-3xl bg-[#16343B] text-white shadow-lg">
@@ -246,7 +249,7 @@ export default function CameraRadarView({
               <p className="mt-0.5 text-[11px] text-white/80">{target.sq.location.hintText}</p>
               {target.isCooling && (
                 <span className="mt-1.5 inline-block rounded-full bg-amber-400/90 px-2.5 py-0.5 text-[10.5px] font-extrabold text-[#232F34]">
-                  ⏳ 쿨타임 {target.cooldownText}
+                  ⏳ 우리 팀 쿨타임 {target.cooldownText}
                 </span>
               )}
               {target.sq.status === 'IN_MATCH' && (

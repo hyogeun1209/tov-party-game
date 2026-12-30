@@ -900,32 +900,46 @@ export default function AdminDashboard({
         <div className="rounded-3xl border border-[#E8E2D0] bg-white p-4 space-y-2.5">
           <h3 className="text-sm font-extrabold text-[#232F34]">🧭 NPC 4조 실시간 현황</h3>
           {squads.map((sq) => {
-            const cd = sq.cooldownUntil ? sq.cooldownUntil.toMillis() : 0;
-            const cooling = cd > nowMs;
+            const coolingTeams = teams
+              .map((t) => {
+                const ms = sq.teamCooldowns?.[t.id]?.toMillis?.() ?? 0;
+                return { team: t, ms };
+              })
+              .filter((x) => x.ms > nowMs);
             return (
               <div
                 key={sq.id}
-                className="flex items-center justify-between rounded-2xl bg-[#FDFBF5] p-3 text-xs border border-[#E8E2D0]"
+                className="rounded-2xl bg-[#FDFBF5] p-3 text-xs border border-[#E8E2D0] space-y-1.5"
               >
-                <div>
-                  <p className="font-extrabold">{sq.name}</p>
-                  <p className="text-[11px] text-[#5F6F75]">코드 {sq.qrToken} · {sq.location.hintText}</p>
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-extrabold">{sq.name}</p>
+                    <p className="text-[11px] text-[#5F6F75]">코드 {sq.qrToken} · {sq.location.hintText}</p>
+                  </div>
+                  <span
+                    className={`shrink-0 rounded-full px-2.5 py-1 text-[10.5px] font-extrabold ${
+                      sq.status === 'IN_MATCH'
+                        ? 'bg-rose-100 text-rose-700'
+                        : 'bg-emerald-100 text-emerald-700'
+                    }`}
+                  >
+                    {sq.status === 'IN_MATCH'
+                      ? `진행 중 (${sq.currentMatch?.teamName})`
+                      : '대기 가능'}
+                  </span>
                 </div>
-                <span
-                  className={`rounded-full px-2.5 py-1 text-[10.5px] font-extrabold ${
-                    sq.status === 'IN_MATCH'
-                      ? 'bg-rose-100 text-rose-700'
-                      : cooling
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-emerald-100 text-emerald-700'
-                  }`}
-                >
-                  {sq.status === 'IN_MATCH'
-                    ? `진행 중 (${sq.currentMatch?.teamName})`
-                    : cooling
-                    ? `쿨타임 ${formatCountdown(cd, nowMs)}`
-                    : '대기 가능'}
-                </span>
+                {coolingTeams.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {coolingTeams.map(({ team, ms }) => (
+                      <span
+                        key={team.id}
+                        className="rounded-lg bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900"
+                      >
+                        ⏳ {team.name.split('·')[0].trim()} {formatCountdown(ms, nowMs)}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}

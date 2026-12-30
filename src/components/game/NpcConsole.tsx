@@ -45,8 +45,20 @@ export default function NpcConsole({
   const activeTeamId = manualTeamId || teams[0]?.id || '';
   const activeCardId = manualCardId || cardList[0]?.id || '';
 
-  const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
-  const isCooling = cooldownMs > nowMs;
+  // 팀별 재접근 쿨타임 계산 (각 팀별로 독립 적용, 다른 팀은 즉시 진행 가능)
+  const activeTeamCooldowns = teams
+    .map((t) => {
+      const ts = squad.teamCooldowns?.[t.id];
+      const ms = ts ? ts.toMillis() : 0;
+      return { team: t, ms, isCooling: ms > nowMs };
+    })
+    .filter((x) => x.isCooling);
+
+  const selectedTeamCooldownMs =
+    activeTeamId && squad.teamCooldowns?.[activeTeamId]
+      ? squad.teamCooldowns[activeTeamId].toMillis()
+      : 0;
+  const isSelectedTeamCooling = selectedTeamCooldownMs > nowMs;
   const activeMatch = squad.currentMatch;
   const matchedTeam = activeMatch ? teams.find((t) => t.id === activeMatch.teamId) : null;
   const selectedCard = activeMatch?.selectedCardId ? cards[activeMatch.selectedCardId] : null;
@@ -178,7 +190,7 @@ export default function NpcConsole({
       setNotice(
         `🎉 정산 완료! [${activeMatch.teamName}] +${baseScoreDelta}점${
           grantedItemIds.length ? ` · 아이템 ${grantedItemIds.length}개 지급` : ''
-        } → 5분 쿨타임 시작!`
+        } → [${activeMatch.teamName}] 5분 재접근 쿨타임 시작! (다른 팀은 바로 가능)`
       );
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '결과 저장 실패');
@@ -219,15 +231,30 @@ export default function NpcConsole({
         </div>
       )}
 
-      {/* 쿨타임 배너 (수동 부여는 아래에서 바로 가능) */}
-      {isCooling && !activeMatch && (
-        <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-4 text-center space-y-1">
-          <p className="text-xs font-extrabold text-amber-800">⏳ NPC 조 5분 공유 쿨타임 대기 중</p>
-          <p className="font-mono text-3xl font-extrabold text-amber-900">
-            {formatCountdown(cooldownMs, nowMs)}
-          </p>
+      {/* 팀별 재접근 쿨타임 현황 (다른 팀은 대기 없이 바로 진행 가능) */}
+      {activeTeamCooldowns.length > 0 && !activeMatch && (
+        <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-extrabold text-amber-900">
+              ⏳ 팀별 재접근 쿨타임 현황
+            </p>
+            <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[10.5px] font-extrabold text-emerald-700">
+              다른 팀은 바로 진행 가능
+            </span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {activeTeamCooldowns.map(({ team, ms }) => (
+              <div
+                key={team.id}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-white px-3 py-1.5 text-xs font-extrabold text-amber-900"
+              >
+                <span>{team.name}</span>
+                <span className="font-mono text-rose-600">{formatCountdown(ms, nowMs)}</span>
+              </div>
+            ))}
+          </div>
           <p className="text-[11px] text-amber-800">
-            필요시 아래에서 [쿨타임 무시]를 체크해 수동으로 바로 미션을 부여할 수 있습니다.
+            각 팀별로 적용되는 쿨타임입니다. 쿨타임 중인 팀도 아래 [쿨타임 무시]를 체크하면 바로 부여할 수 있습니다.
           </p>
         </div>
       )}
@@ -250,11 +277,16 @@ export default function NpcConsole({
                 onChange={(e) => setManualTeamId(e.target.value)}
                 className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2.5 text-xs font-extrabold"
               >
-                {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name} ({t.members?.length ?? 0}명) {squad.lastTeamId === t.id ? '· 직전 진행' : ''}
-                  </option>
-                ))}
+                {teams.map((t) => {
+                  const tMs = squad.teamCooldowns?.[t.id]?.toMillis?.() ?? 0;
+                  const tCooling = tMs > nowMs;
+                  return (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.members?.length ?? 0}명)
+                      {tCooling ? ` · ⏳ 쿨타임 ${formatCountdown(tMs, nowMs)}` : ' · ✅ 가능'}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -285,7 +317,7 @@ export default function NpcConsole({
                 onChange={(e) => setIgnoreCooldown(e.target.checked)}
                 className="h-4 w-4 accent-[#3D8E96]"
               />
-              <span>쿨타임 · 연속 방문 제한 무시하고 바로 부여</span>
+              <span>해당 팀 쿨타임 무시하고 바로 부여</span>
             </label>
           </div>
 
@@ -300,7 +332,7 @@ export default function NpcConsole({
             </button>
             <button
               type="button"
-              disabled={busy || !activeTeamId || isCooling}
+              disabled={busy || !activeTeamId || isSelectedTeamCooling}
               onClick={handleRandomDrawStart}
               className="rounded-2xl border border-[#84CCD3] bg-[#E4F4F6] py-3.5 text-xs font-extrabold text-[#3D8E96] active:scale-95 disabled:opacity-50"
             >

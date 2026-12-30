@@ -87,7 +87,8 @@ export interface NpcSquadDoc {
   cardPoolIds: string[];
   status: 'AVAILABLE' | 'IN_MATCH' | 'COOLDOWN';
   currentMatch: CurrentMatchState | null;
-  cooldownUntil: Timestamp | null;
+  cooldownUntil: Timestamp | null; // 구버전 호환용 (더 이상 전체 잠금에 사용하지 않음)
+  teamCooldowns?: Record<string, Timestamp>; // 팀별 재접근 쿨타임 (teamId -> 만료 시각)
   lastTeamId: string | null;
 }
 

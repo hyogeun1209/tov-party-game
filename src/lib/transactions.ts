@@ -88,16 +88,13 @@ export async function startNpcEncounterTx(params: {
     }
 
     const nowMs = Date.now();
-    const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
+    const teamCooldownTs = squad.teamCooldowns?.[params.teamId];
+    const cooldownMs = teamCooldownTs ? teamCooldownTs.toMillis() : 0;
     if (cooldownMs > nowMs) {
       const remainSec = Math.ceil((cooldownMs - nowMs) / 1000);
       const min = Math.floor(remainSec / 60);
       const sec = remainSec % 60;
-      throw new Error(`NPC 조 쿨타임 대기 중입니다. (${min}분 ${sec}초 남음)`);
-    }
-
-    if (squad.lastTeamId === params.teamId) {
-      throw new Error('직전에 이용한 NPC 조입니다. 다른 NPC 조를 먼저 찾아주세요!');
+      throw new Error(`우리 팀은 이 NPC 조에 재접근 쿨타임 중입니다. (${min}분 ${sec}초 남음)`);
     }
 
     if (!squad.cardPoolIds || squad.cardPoolIds.length < 2) {
@@ -207,10 +204,14 @@ export async function completeMatchTx(params: {
       updatedAt: serverTimestamp(),
     });
 
+    const nextTeamCooldowns: Record<string, Timestamp> = { ...(squad.teamCooldowns ?? {}) };
+    nextTeamCooldowns[teamId] = Timestamp.fromMillis(Date.now() + cooldownMs);
+
     tx.update(squadRef, {
-      status: 'COOLDOWN',
+      status: 'AVAILABLE',
       currentMatch: null,
-      cooldownUntil: Timestamp.fromMillis(Date.now() + cooldownMs),
+      cooldownUntil: null,
+      teamCooldowns: nextTeamCooldowns,
       lastTeamId: teamId,
     });
 
@@ -714,13 +715,13 @@ export async function manualAssignMissionTx(params: {
 
     if (!params.ignoreCooldown) {
       const nowMs = Date.now();
-      const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
+      const teamCooldownTs = squad.teamCooldowns?.[params.teamId];
+      const cooldownMs = teamCooldownTs ? teamCooldownTs.toMillis() : 0;
       if (cooldownMs > nowMs) {
         const remainSec = Math.ceil((cooldownMs - nowMs) / 1000);
-        throw new Error(`쿨타임 대기 중입니다. (${Math.floor(remainSec / 60)}분 ${remainSec % 60}초 남음)`);
-      }
-      if (squad.lastTeamId === params.teamId) {
-        throw new Error('직전에 진행한 팀입니다. 강제 부여하려면 [쿨타임/연속방문 무시]를 체크하세요.');
+        throw new Error(
+          `[${params.teamName}]은(는) 쿨타임 대기 중입니다. (${Math.floor(remainSec / 60)}분 ${remainSec % 60}초 남음)`
+        );
       }
     }
 

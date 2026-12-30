@@ -315,6 +315,7 @@ export default function PlayerMainPage() {
         {!isSettlement && !isFinished && (
           <CameraRadarView
             squads={squads}
+            myTeamId={user.teamId ?? ''}
             proximityRadius={session?.proximityRadiusMeters ?? 20}
             nowMs={nowMs}
             onCheckInClick={(sq) => handleNpcCheckIn(sq)}
