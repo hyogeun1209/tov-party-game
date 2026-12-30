@@ -7,7 +7,12 @@ import { db } from '@/lib/firebase';
 import { formatCountdown } from '@/lib/geo';
 import { calculateTeamScore, computeMvpAwards } from '@/lib/scoring';
 import { seedInitialPartyData } from '@/lib/seed';
-import { grantBonusPointsTx } from '@/lib/transactions';
+import {
+  assignMemberToTeamTx,
+  grantBonusPointsTx,
+  removeMemberFromTeamTx,
+  updateMemberRoleTx,
+} from '@/lib/transactions';
 import {
   EmergencyMissionDoc,
   GamePhase,
@@ -56,6 +61,13 @@ export default function AdminDashboard({
   const [bonusTeamId, setBonusTeamId] = useState(teams[0]?.id ?? 'team_1');
   const [bonusDelta, setBonusDelta] = useState(50);
   const [toastMsg, setToastMsg] = useState('');
+  const [newMemberName, setNewMemberName] = useState('');
+  const [newMemberTovId, setNewMemberTovId] = useState('');
+  const [newMemberTeamId, setNewMemberTeamId] = useState('');
+  const [newMemberRole, setNewMemberRole] = useState<'player' | 'captain'>('player');
+  const [rosterBusy, setRosterBusy] = useState(false);
+
+  const selectedAssignTeamId = newMemberTeamId || teams[0]?.id || 'team_1';
 
   const rankedTeams = useMemo(() => {
     return teams
@@ -131,6 +143,58 @@ export default function AdminDashboard({
   async function handleBonusGrant() {
     await grantBonusPointsTx(bonusTeamId, bonusDelta);
     setToastMsg(`✅ 보너스 점수 ${bonusDelta > 0 ? '+' : ''}${bonusDelta}점이 반영되었습니다.`);
+  }
+
+  async function handleAssignMember(e: React.SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!newMemberName.trim()) return;
+    setRosterBusy(true);
+    try {
+      await assignMemberToTeamTx({
+        targetTeamId: selectedAssignTeamId,
+        allTeamIds: teams.map((t) => t.id),
+        memberId: newMemberTovId.replace(/[^0-9]/g, ''),
+        name: newMemberName.trim(),
+        role: newMemberRole,
+      });
+      setToastMsg(`✅ [${newMemberName.trim()}]님을 팀에 배정했습니다!`);
+      setNewMemberName('');
+      setNewMemberTovId('');
+      setNewMemberRole('player');
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '인원 배정 실패');
+    } finally {
+      setRosterBusy(false);
+    }
+  }
+
+  async function handleMoveMember(memberId: string, name: string, role: 'player' | 'captain', targetTeamId: string) {
+    setRosterBusy(true);
+    try {
+      await assignMemberToTeamTx({
+        targetTeamId,
+        allTeamIds: teams.map((t) => t.id),
+        memberId,
+        name,
+        role,
+      });
+      setToastMsg(`✅ [${name}]님을 다른 팀으로 이동했습니다.`);
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '이동 실패');
+    } finally {
+      setRosterBusy(false);
+    }
+  }
+
+  async function handleToggleCaptain(teamId: string, memberId: string, currentRole: 'player' | 'captain') {
+    await updateMemberRoleTx(teamId, memberId, currentRole === 'captain' ? 'player' : 'captain');
+    setToastMsg('✅ 팀장/팀원 역할이 변경되었습니다.');
+  }
+
+  async function handleRemoveMember(teamId: string, memberId: string, name: string) {
+    if (!confirm(`[${name}]님을 팀에서 제외할까요?`)) return;
+    await removeMemberFromTeamTx(teamId, memberId);
+    setToastMsg(`🗑️ [${name}]님을 팀에서 제외했습니다.`);
   }
 
   function exportCsvReport() {
@@ -219,6 +283,133 @@ export default function AdminDashboard({
               </button>
             ))}
           </div>
+        </div>
+      </div>
+
+      {/* 1.5 플레이어 팀 인원 배정 (관리자 전용) */}
+      <div className="rounded-3xl border-2 border-[#84CCD3]/70 bg-white p-5 shadow-sm space-y-4">
+        <div>
+          <h2 className="text-base font-extrabold text-[#232F34]">👥 플레이어 팀 인원 배정 (관리자 설정)</h2>
+          <p className="text-xs text-[#5F6F75] mt-0.5">
+            이름과 기존 TOV 앱 아이디(10자리)를 등록해 두면, 회원이 TOV 앱에서 넘어올 때 해당 팀으로 <strong>자동 로그인</strong>됩니다.
+          </p>
+        </div>
+
+        <form onSubmit={handleAssignMember} className="grid grid-cols-1 gap-2 sm:grid-cols-12 bg-[#FDFBF5] p-3.5 rounded-2xl border border-[#E8E2D0]">
+          <input
+            type="text"
+            required
+            value={newMemberName}
+            onChange={(e) => setNewMemberName(e.target.value)}
+            placeholder="이름 (예: 김민수)"
+            className="sm:col-span-3 rounded-xl border border-[#E8E2D0] bg-white px-3 py-2 text-xs font-bold"
+          />
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={10}
+            value={newMemberTovId}
+            onChange={(e) => setNewMemberTovId(e.target.value.replace(/[^0-9]/g, ''))}
+            placeholder="TOV 아이디 10자리 (선택)"
+            className="sm:col-span-3 rounded-xl border border-[#E8E2D0] bg-white px-3 py-2 font-mono text-xs font-bold"
+          />
+          <select
+            value={selectedAssignTeamId}
+            onChange={(e) => setNewMemberTeamId(e.target.value)}
+            className="sm:col-span-2 rounded-xl border border-[#E8E2D0] bg-white px-2.5 py-2 text-xs font-bold"
+          >
+            {teams.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+          <select
+            value={newMemberRole}
+            onChange={(e) => setNewMemberRole(e.target.value as 'player' | 'captain')}
+            className="sm:col-span-2 rounded-xl border border-[#E8E2D0] bg-white px-2.5 py-2 text-xs font-bold"
+          >
+            <option value="player">팀원</option>
+            <option value="captain">👑 팀장</option>
+          </select>
+          <button
+            type="submit"
+            disabled={rosterBusy}
+            className="sm:col-span-2 rounded-xl bg-[#3D8E96] py-2 text-xs font-extrabold text-white shadow-sm disabled:opacity-50"
+          >
+            + 배정
+          </button>
+        </form>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {teams.map((t) => (
+            <div key={t.id} className="rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3.5 space-y-2">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-extrabold text-[#232F34] flex items-center gap-1.5">
+                  <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.color }} />
+                  {t.name}
+                </p>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-[#3D8E96] border border-[#E8E2D0]">
+                  {(t.members ?? []).length}명
+                </span>
+              </div>
+
+              {(t.members ?? []).length === 0 ? (
+                <p className="py-3 text-center text-[11px] text-[#8D9B9F]">배정된 인원이 없습니다.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {(t.members ?? []).map((m) => (
+                    <div
+                      key={m.memberId}
+                      className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-white px-2.5 py-2 text-xs border border-[#E8E2D0]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-extrabold text-[#232F34]">
+                          {m.role === 'captain' ? '👑 ' : ''}
+                          {m.name}
+                        </span>
+                        {/^[0-9]{10}$/.test(m.memberId) && (
+                          <span className="ml-1.5 font-mono text-[10px] text-[#8D9B9F]">{m.memberId}</span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleCaptain(t.id, m.memberId, m.role)}
+                          className={`rounded-lg px-2 py-1 text-[10px] font-bold ${
+                            m.role === 'captain'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-gray-100 text-gray-600'
+                          }`}
+                        >
+                          {m.role === 'captain' ? '팀장 해제' : '팀장 지정'}
+                        </button>
+                        <select
+                          aria-label="팀 이동"
+                          value={t.id}
+                          onChange={(e) => handleMoveMember(m.memberId, m.name, m.role, e.target.value)}
+                          className="rounded-lg border border-[#E8E2D0] bg-[#FDFBF5] px-1.5 py-1 text-[10px] font-bold"
+                        >
+                          {teams.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.name.split('·')[0].trim()}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveMember(t.id, m.memberId, m.name)}
+                          className="rounded-lg bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-500"
+                        >
+                          삭제
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       </div>
 

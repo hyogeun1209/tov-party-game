@@ -444,3 +444,129 @@ export async function castMvpVote(params: {
     createdAt: serverTimestamp(),
   });
 }
+
+
+/** 8. 관리자 전용: 팀 인원 배정 (다른 팀에 있던 멤버면 자동 이동, 중복 방지) */
+export async function assignMemberToTeamTx(params: {
+  targetTeamId: string;
+  allTeamIds: string[];
+  memberId: string;
+  name: string;
+  role: 'player' | 'captain';
+}) {
+  const cleanId = params.memberId.trim() || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanName = params.name.trim();
+  if (!cleanName) throw new Error('이름을 입력해 주세요.');
+
+  const uniqueTeamIds = Array.from(new Set([...params.allTeamIds, params.targetTeamId]));
+  const teamRefs = uniqueTeamIds.map((id) => doc(db, 'teams', id));
+
+  return runTransaction(db, async (tx) => {
+    const snaps = await Promise.all(teamRefs.map((r) => tx.get(r)));
+    let preservedVotes = 0;
+    let preservedScore = 0;
+
+    snaps.forEach((snap, idx) => {
+      if (!snap.exists()) return;
+      const team = snap.data() as TeamDoc;
+      const members = [...(team.members ?? [])];
+      const filtered = members.filter((m) => {
+        const isSame = m.memberId === cleanId || (cleanName && m.name === cleanName);
+        if (isSame) {
+          preservedVotes = Math.max(preservedVotes, m.mvpVotesReceived ?? 0);
+          preservedScore = Math.max(preservedScore, m.contributedScore ?? 0);
+        }
+        return !isSame;
+      });
+
+      if (uniqueTeamIds[idx] === params.targetTeamId) {
+        filtered.push({
+          memberId: cleanId,
+          name: cleanName,
+          role: params.role,
+          mvpVotesReceived: preservedVotes,
+          contributedScore: preservedScore,
+        });
+        tx.update(teamRefs[idx], { members: filtered, updatedAt: serverTimestamp() });
+      } else if (filtered.length !== members.length) {
+        tx.update(teamRefs[idx], { members: filtered, updatedAt: serverTimestamp() });
+      }
+    });
+
+    return cleanId;
+  });
+}
+
+/** 9. 관리자 전용: 팀 인원 삭제 */
+export async function removeMemberFromTeamTx(teamId: string, memberId: string) {
+  const teamRef = doc(db, 'teams', teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) return;
+    const team = snap.data() as TeamDoc;
+    const next = (team.members ?? []).filter((m) => m.memberId !== memberId);
+    tx.update(teamRef, { members: next, updatedAt: serverTimestamp() });
+  });
+}
+
+/** 10. 관리자 전용: 팀장/팀원 역할 변경 */
+export async function updateMemberRoleTx(teamId: string, memberId: string, role: 'player' | 'captain') {
+  const teamRef = doc(db, 'teams', teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) return;
+    const team = snap.data() as TeamDoc;
+    const next = (team.members ?? []).map((m) =>
+      m.memberId === memberId ? { ...m, role } : m
+    );
+    tx.update(teamRef, { members: next, updatedAt: serverTimestamp() });
+  });
+}
+
+/** 11. NPC 수동 미션 부여 (팀을 만났을 때 NPC가 직접 미션 카드를 골라 즉시 부여) */
+export async function manualAssignMissionTx(params: {
+  npcSquadId: string;
+  teamId: string;
+  teamName: string;
+  cardId: string;
+  ignoreCooldown?: boolean;
+}) {
+  const squadRef = doc(db, 'npc_squads', params.npcSquadId);
+
+  return runTransaction(db, async (tx) => {
+    const squadSnap = await tx.get(squadRef);
+    if (!squadSnap.exists()) throw new Error('NPC 조 정보를 찾을 수 없습니다.');
+    const squad = squadSnap.data() as NpcSquadDoc;
+
+    if (squad.status === 'IN_MATCH' && squad.currentMatch) {
+      throw new Error(`이미 [${squad.currentMatch.teamName}] 미션이 진행 중입니다. 먼저 완료하거나 취소해 주세요.`);
+    }
+
+    if (!params.ignoreCooldown) {
+      const nowMs = Date.now();
+      const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
+      if (cooldownMs > nowMs) {
+        const remainSec = Math.ceil((cooldownMs - nowMs) / 1000);
+        throw new Error(`쿨타임 대기 중입니다. (${Math.floor(remainSec / 60)}분 ${remainSec % 60}초 남음)`);
+      }
+      if (squad.lastTeamId === params.teamId) {
+        throw new Error('직전에 진행한 팀입니다. 강제 부여하려면 [쿨타임/연속방문 무시]를 체크하세요.');
+      }
+    }
+
+    const matchId = doc(collection(db, 'match_logs')).id;
+    tx.update(squadRef, {
+      status: 'IN_MATCH',
+      cooldownUntil: null,
+      currentMatch: {
+        matchId,
+        teamId: params.teamId,
+        teamName: params.teamName,
+        drawnCardIds: [params.cardId, params.cardId],
+        selectedCardId: params.cardId,
+        lockedAt: serverTimestamp(),
+      },
+    });
+    return { matchId };
+  });
+}

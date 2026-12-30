@@ -8,6 +8,7 @@ import {
   cancelNpcMatchTx,
   completeMatchTx,
   lockSelectedCardTx,
+  manualAssignMissionTx,
   startNpcEncounterTx,
 } from '@/lib/transactions';
 import { GameCardDoc, ItemDoc, NpcSquadDoc, TeamDoc } from '@/types/game';
@@ -31,11 +32,18 @@ export default function NpcConsole({
   cooldownMinutes,
   nowMs,
 }: Props) {
-  const [manualTeamId, setManualTeamId] = useState(teams[0]?.id ?? '');
+  const cardList = Object.values(cards);
+  const [manualTeamId, setManualTeamId] = useState('');
+  const [manualCardId, setManualCardId] = useState('');
+  const [ignoreCooldown, setIgnoreCooldown] = useState(true);
   const [selectedMvpId, setSelectedMvpId] = useState('');
   const [customItemId, setCustomItemId] = useState('');
+  const [customScore, setCustomScore] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+
+  const activeTeamId = manualTeamId || teams[0]?.id || '';
+  const activeCardId = manualCardId || cardList[0]?.id || '';
 
   const cooldownMs = squad.cooldownUntil ? squad.cooldownUntil.toMillis() : 0;
   const isCooling = cooldownMs > nowMs;
@@ -67,8 +75,32 @@ export default function NpcConsole({
     );
   }
 
-  async function handleManualStart() {
-    const t = teams.find((x) => x.id === manualTeamId);
+  /** NPC 수동 미션 즉시 부여 */
+  async function handleManualAssign() {
+    const t = teams.find((x) => x.id === activeTeamId);
+    const c = cards[activeCardId];
+    if (!t || !c) return setNotice('팀과 부여할 미션을 먼저 선택해 주세요.');
+    setBusy(true);
+    setNotice('');
+    try {
+      await manualAssignMissionTx({
+        npcSquadId: squad.id,
+        teamId: t.id,
+        teamName: t.name,
+        cardId: c.id,
+        ignoreCooldown,
+      });
+      setNotice(`🎯 [${t.name}]에 [${c.title}] 미션을 바로 부여했습니다! (팀원 화면에도 즉시 표시됨)`);
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '미션 부여 실패');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 기존 방식: 랜덤 2장 뽑기 */
+  async function handleRandomDrawStart() {
+    const t = teams.find((x) => x.id === activeTeamId);
     if (!t) return;
     setBusy(true);
     setNotice('');
@@ -79,7 +111,7 @@ export default function NpcConsole({
         teamName: t.name,
         bypassQrCheck: true,
       });
-      setNotice(`✅ [${t.name}] 입장 완료! 랜덤 게임 카드 2장이 뽑혔습니다.`);
+      setNotice(`🎲 [${t.name}] 랜덤 게임 카드 2장이 뽑혔습니다!`);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '입장 실패');
     } finally {
@@ -123,6 +155,10 @@ export default function NpcConsole({
         baseScoreDelta = Math.round(selectedCard.winReward.baseScore * 0.6);
       }
 
+      if (customScore.trim() !== '' && !Number.isNaN(Number(customScore))) {
+        baseScoreDelta = Number(customScore);
+      }
+
       const mvpMember = matchedTeam?.members?.find((m) => m.memberId === selectedMvpId);
       await completeMatchTx({
         npcSquadId: squad.id,
@@ -138,6 +174,7 @@ export default function NpcConsole({
 
       setSelectedMvpId('');
       setCustomItemId('');
+      setCustomScore('');
       setNotice(
         `🎉 정산 완료! [${activeMatch.teamName}] +${baseScoreDelta}점${
           grantedItemIds.length ? ` · 아이템 ${grantedItemIds.length}개 지급` : ''
@@ -182,57 +219,104 @@ export default function NpcConsole({
         </div>
       )}
 
-      {/* 상태 1: 5분 공유 쿨타임 */}
+      {/* 쿨타임 배너 (수동 부여는 아래에서 바로 가능) */}
       {isCooling && !activeMatch && (
-        <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-6 text-center space-y-2">
+        <div className="rounded-3xl border-2 border-amber-300 bg-amber-50 p-4 text-center space-y-1">
           <p className="text-xs font-extrabold text-amber-800">⏳ NPC 조 5분 공유 쿨타임 대기 중</p>
-          <p className="font-mono text-5xl font-extrabold text-amber-900">
+          <p className="font-mono text-3xl font-extrabold text-amber-900">
             {formatCountdown(cooldownMs, nowMs)}
           </p>
-          <p className="text-xs text-amber-800">
-            직전 진행 팀 재진입 방지 및 다음 팀 맞이 준비 시간입니다.
+          <p className="text-[11px] text-amber-800">
+            필요시 아래에서 [쿨타임 무시]를 체크해 수동으로 바로 미션을 부여할 수 있습니다.
           </p>
         </div>
       )}
 
-      {/* 상태 2: 대기 중 (팀 체크인 수동 승인) */}
-      {!isCooling && !activeMatch && (
-        <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 space-y-3 shadow-sm">
-          <h3 className="text-sm font-extrabold text-[#232F34]">✅ 다음 팀 입장 대기 중</h3>
-          <p className="text-xs text-[#5F6F75]">
-            플레이어 팀이 체크인 코드(<strong>{squad.qrToken}</strong>)를 입력하거나, 아래에서 직접 팀을 선택해 입장시킬 수 있습니다.
-          </p>
-          <div className="flex gap-2">
-            <select
-              value={manualTeamId}
-              onChange={(e) => setManualTeamId(e.target.value)}
-              className="flex-1 rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2.5 text-xs font-bold"
-            >
-              {teams.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name} {squad.lastTeamId === t.id ? '(직전 진행)' : ''}
-                </option>
-              ))}
-            </select>
+      {/* 대기 중: NPC 수동 미션 부여 (메인) + 랜덤 2장 뽑기 (보조) */}
+      {!activeMatch && (
+        <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 space-y-4 shadow-sm">
+          <div>
+            <h3 className="text-sm font-extrabold text-[#232F34]">🎯 만난 팀에게 수동으로 미션 부여하기</h3>
+            <p className="mt-0.5 text-xs text-[#5F6F75]">
+              현장에서 팀을 만났을 때 팀과 미션을 직접 골라 바로 시작할 수 있습니다.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">1. 만난 팀 선택</label>
+              <select
+                value={activeTeamId}
+                onChange={(e) => setManualTeamId(e.target.value)}
+                className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2.5 text-xs font-extrabold"
+              >
+                {teams.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.members?.length ?? 0}명) {squad.lastTeamId === t.id ? '· 직전 진행' : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">2. 부여할 미션 선택</label>
+              <select
+                value={activeCardId}
+                onChange={(e) => setManualCardId(e.target.value)}
+                className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2.5 text-xs font-extrabold"
+              >
+                {cardList.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.title} (승리 +{c.winReward.baseScore}점 · {c.durationSec}초)
+                  </option>
+                ))}
+              </select>
+              {cards[activeCardId] && (
+                <p className="mt-1.5 rounded-xl bg-[#FDFBF5] px-3 py-2 text-[11px] text-[#5F6F75] border border-[#E8E2D0]">
+                  📝 {cards[activeCardId].summary}
+                </p>
+              )}
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-bold text-[#5F6F75] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ignoreCooldown}
+                onChange={(e) => setIgnoreCooldown(e.target.checked)}
+                className="h-4 w-4 accent-[#3D8E96]"
+              />
+              <span>쿨타임 · 연속 방문 제한 무시하고 바로 부여</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <button
               type="button"
-              disabled={busy}
-              onClick={handleManualStart}
-              className="rounded-xl bg-[#3D8E96] px-4 py-2.5 text-xs font-extrabold text-white disabled:opacity-50"
+              disabled={busy || !activeTeamId || !activeCardId}
+              onClick={handleManualAssign}
+              className="rounded-2xl bg-[#3D8E96] py-3.5 text-xs font-extrabold text-white shadow active:scale-95 disabled:opacity-50"
             >
-              🎲 랜덤 2장 뽑기
+              🎯 이 미션 바로 부여하기
+            </button>
+            <button
+              type="button"
+              disabled={busy || !activeTeamId || isCooling}
+              onClick={handleRandomDrawStart}
+              className="rounded-2xl border border-[#84CCD3] bg-[#E4F4F6] py-3.5 text-xs font-extrabold text-[#3D8E96] active:scale-95 disabled:opacity-50"
+            >
+              🎲 랜덤 2장 뽑기 (팀장 선택)
             </button>
           </div>
         </div>
       )}
 
-      {/* 상태 3: 매치 진행 중 */}
+      {/* 매치 진행 중 */}
       {activeMatch && (
         <div className="rounded-3xl border-2 border-[#3D8E96] bg-white p-5 space-y-4 shadow-md">
           <div className="flex items-center justify-between">
             <div>
               <span className="rounded-full bg-[#E4F4F6] px-2.5 py-0.5 text-[11px] font-extrabold text-[#3D8E96]">
-                진행 중인 팀
+                미션 진행 중인 팀
               </span>
               <h3 className="mt-1 text-lg font-extrabold text-[#232F34]">{activeMatch.teamName}</h3>
             </div>
@@ -245,18 +329,17 @@ export default function NpcConsole({
             </button>
           </div>
 
-          {/* 3-A. 랜덤 2장 중 팀장 선택 대기 */}
           {!selectedCard ? (
             <div className="space-y-2.5">
               <p className="text-xs font-bold text-[#3D8E96]">
                 🎴 랜덤 추첨된 게임 카드 2장 (팀장 폰에서 선택하거나 NPC가 대신 확정)
               </p>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                {activeMatch.drawnCardIds.map((cid) => {
+                {activeMatch.drawnCardIds.map((cid, idx) => {
                   const c = cards[cid];
                   return (
                     <button
-                      key={cid}
+                      key={`${cid}_${idx}`}
                       type="button"
                       disabled={busy}
                       onClick={() => handleForceSelectCard(cid)}
@@ -273,11 +356,10 @@ export default function NpcConsole({
               </div>
             </div>
           ) : (
-            /* 3-B. 선택 확정 → 연습 없이 즉시 본게임 + 결과 지급 */
             <div className="space-y-4">
               <div className="rounded-2xl bg-[#E4F4F6] p-4 space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-extrabold text-[#3D8E96]">🔒 확정된 본게임 (연습 없음!)</span>
+                  <span className="text-xs font-extrabold text-[#3D8E96]">🔒 부여된 본게임 (연습 없음!)</span>
                   <span className="text-xs font-bold text-[#232F34]">⏱ {selectedCard.durationSec}초</span>
                 </div>
                 <h4 className="text-base font-extrabold text-[#232F34]">{selectedCard.title}</h4>
@@ -288,18 +370,17 @@ export default function NpcConsole({
                 </ul>
               </div>
 
-              {/* 추가/지정 보상 아이템 & 활약 팀원(MVP) 선택 */}
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">
-                    승리 지급 아이템 (비우면 랜덤 조각)
+                    지급 아이템 (승리 시)
                   </label>
                   <select
                     value={customItemId}
                     onChange={(e) => setCustomItemId(e.target.value)}
-                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2 text-xs font-bold"
+                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-2.5 py-2 text-xs font-bold"
                   >
-                    <option value="">🎲 랜덤 세트 조각 자동 지급</option>
+                    <option value="">🎲 랜덤 세트 조각</option>
                     {Object.values(items).map((it) => (
                       <option key={it.id} value={it.id}>
                         {it.icon} {it.name}
@@ -310,12 +391,25 @@ export default function NpcConsole({
 
                 <div>
                   <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">
-                    이번 매치 활약 팀원 (MVP 기록)
+                    직접 점수 입력 (선택)
+                  </label>
+                  <input
+                    type="number"
+                    value={customScore}
+                    onChange={(e) => setCustomScore(e.target.value)}
+                    placeholder={`기본 승 ${selectedCard.winReward.baseScore}`}
+                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-2.5 py-2 text-xs font-bold"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">
+                    활약 팀원 (MVP)
                   </label>
                   <select
                     value={selectedMvpId}
                     onChange={(e) => setSelectedMvpId(e.target.value)}
-                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2 text-xs font-bold"
+                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-2.5 py-2 text-xs font-bold"
                   >
                     <option value="">선택 안 함</option>
                     {(matchedTeam?.members ?? []).map((m) => (

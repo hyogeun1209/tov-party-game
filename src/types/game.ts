@@ -23,6 +23,7 @@ export interface GameSession {
   mvpVotingOpen: boolean;
   adminPin: string;
   npcPin: string;
+  adminIds?: string[];
   updatedAt?: Timestamp;
 }
 
@@ -69,6 +70,7 @@ export interface NpcSquadDoc {
   id: string;
   name: string;
   staffNames: [string, string];
+  staffIds?: string[];
   qrToken: string;
   location: {
     lat: number;

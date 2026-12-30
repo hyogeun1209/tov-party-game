@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db, ensureFirebaseAuth } from '@/lib/firebase';
 import { getLocalSession, setLocalSession } from '@/lib/session-store';
-import { joinTeamRosterTx } from '@/lib/transactions';
 import { GameSession, NpcSquadDoc, TeamDoc, UserRole } from '@/types/game';
+
+const SUPER_ADMIN_ID = '0212096227';
 
 export default function OnboardingPage() {
   const router = useRouter();
@@ -21,31 +22,138 @@ export default function OnboardingPage() {
   const [loading, setLoading] = useState(false);
   const [authWarning, setAuthWarning] = useState('');
 
-  useEffect(() => {
-    const saved = getLocalSession();
-    if (saved) setName(saved.name);
+  // 기존 TOV 앱에서 자동 전달된 사용자 정보
+  const [tovAutoUser, setTovAutoUser] = useState<{ id: string; name: string } | null>(null);
+  const [checkingAuto, setCheckingAuto] = useState(true);
+  const [showManualForm, setShowManualForm] = useState(false);
 
-    (async () => {
+  const tryAutoLoginWithTovId = useCallback(
+    async (
+      tovId: string,
+      tovName: string,
+      loadedSession: GameSession | null,
+      loadedTeams: TeamDoc[],
+      loadedSquads: NpcSquadDoc[]
+    ): Promise<boolean> => {
+      // 1. 관리자가 팀에 배정한 플레이어/팀장 매칭 (TOV ID 우선, 없으면 이름 매칭)
+      for (const team of loadedTeams) {
+        const matched = (team.members ?? []).find(
+          (m) => m.memberId === tovId || (tovName && m.name.trim() === tovName.trim())
+        );
+        if (matched) {
+          setLocalSession({
+            memberId: matched.memberId,
+            name: matched.name,
+            role: matched.role,
+            teamId: team.id,
+          });
+          router.replace('/play');
+          return true;
+        }
+      }
+
+      // 2. NPC 담당자 매칭
+      const matchedNpc = loadedSquads.find(
+        (sq) =>
+          sq.staffIds?.includes(tovId) ||
+          (tovName && sq.staffNames?.some((sn) => sn.trim() === tovName.trim()))
+      );
+      if (matchedNpc) {
+        setLocalSession({
+          memberId: tovId,
+          name: tovName || 'NPC 운영진',
+          role: 'npc',
+          npcSquadId: matchedNpc.id,
+        });
+        router.replace('/npc');
+        return true;
+      }
+
+      // 3. 대표 관리자 / 지정 관리자 자동 입장
+      if (tovId === SUPER_ADMIN_ID || loadedSession?.adminIds?.includes(tovId)) {
+        setLocalSession({
+          memberId: tovId,
+          name: tovName || '관리자',
+          role: 'admin',
+        });
+        router.replace('/admin');
+        return true;
+      }
+
+      return false;
+    },
+    [router]
+  );
+
+  const loadAndCheckAuto = useCallback(async () => {
+    setCheckingAuto(true);
+    setError('');
+    try {
       const authRes = await ensureFirebaseAuth();
       if (!authRes.ok) {
         setAuthWarning(
           'Firebase 콘솔 > Authentication > Sign-in method에서 [익명(Anonymous)] 로그인을 켜주세요.'
         );
       }
-      try {
-        const [sSnap, tSnap, nSnap] = await Promise.all([
-          getDoc(doc(db, 'game_sessions', 'current')),
-          getDocs(collection(db, 'teams')),
-          getDocs(collection(db, 'npc_squads')),
-        ]);
-        if (sSnap.exists()) setSession(sSnap.data() as GameSession);
-        setTeams(tSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TeamDoc, 'id'>) })));
-        setSquads(nSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NpcSquadDoc, 'id'>) })));
-      } catch {
-        // 초기 세팅 전일 수 있음
+
+      const [sSnap, tSnap, nSnap] = await Promise.all([
+        getDoc(doc(db, 'game_sessions', 'current')),
+        getDocs(collection(db, 'teams')),
+        getDocs(collection(db, 'npc_squads')),
+      ]);
+
+      const loadedSession = sSnap.exists() ? (sSnap.data() as GameSession) : null;
+      const loadedTeams = tSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TeamDoc, 'id'>) }));
+      const loadedSquads = nSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NpcSquadDoc, 'id'>) }));
+
+      setSession(loadedSession);
+      setTeams(loadedTeams);
+      setSquads(loadedSquads);
+
+      // URL 파라미터 또는 sessionStorage에서 TOV 앱 전달 정보 확인
+      let incomingId = '';
+      let incomingName = '';
+      if (typeof window !== 'undefined') {
+        const sp = new URLSearchParams(window.location.search);
+        incomingId = (sp.get('tovId') || '').replace(/[^0-9]/g, '');
+        incomingName = (sp.get('tovName') || '').trim();
+
+        if (incomingId) {
+          window.sessionStorage.setItem('tov_auto_id', incomingId);
+          window.sessionStorage.setItem('tov_auto_name', incomingName);
+          window.history.replaceState({}, '', '/');
+        } else {
+          incomingId = window.sessionStorage.getItem('tov_auto_id') || '';
+          incomingName = window.sessionStorage.getItem('tov_auto_name') || '';
+        }
       }
-    })();
-  }, []);
+
+      if (incomingId) {
+        setTovAutoUser({ id: incomingId, name: incomingName || '회원' });
+        setName(incomingName || '');
+        const loggedIn = await tryAutoLoginWithTovId(
+          incomingId,
+          incomingName,
+          loadedSession,
+          loadedTeams,
+          loadedSquads
+        );
+        if (loggedIn) return;
+      } else {
+        const saved = getLocalSession();
+        if (saved) setName(saved.name);
+        setShowManualForm(true);
+      }
+    } catch {
+      setShowManualForm(true);
+    } finally {
+      setCheckingAuto(false);
+    }
+  }, [tryAutoLoginWithTovId]);
+
+  useEffect(() => {
+    loadAndCheckAuto();
+  }, [loadAndCheckAuto]);
 
   async function handleEnter(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -55,7 +163,7 @@ export default function OnboardingPage() {
 
     try {
       await ensureFirebaseAuth();
-      const memberId = `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const memberId = tovAutoUser?.id || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
 
       if (role === 'admin') {
         const expected = session?.adminPin ?? '0000';
@@ -73,34 +181,29 @@ export default function OnboardingPage() {
         return;
       }
 
-      // 플레이어 또는 팀장: 팀 코드로 매칭
-      const matchedTeam = teams.find((t) =>
-        role === 'captain'
-          ? t.captainCode === code.trim() || t.joinCode === code.trim()
-          : t.joinCode === code.trim()
-      );
-      if (!matchedTeam) {
-        throw new Error(
-          teams.length === 0
-            ? '아직 관리자가 초기 데이터를 생성하지 않았습니다. 관리자(PIN 0000)로 먼저 초기화해 주세요.'
-            : '팀 입장 코드가 올바르지 않습니다. (예: 1팀 1111, 2팀 2222, 3팀 3333, 4팀 4444)'
+      // 플레이어/팀장: 관리자가 배정한 명단에서 이름 또는 TOV ID로 조회
+      const cleanInput = code.trim();
+      for (const team of teams) {
+        const found = (team.members ?? []).find(
+          (m) =>
+            (cleanInput && m.memberId === cleanInput) ||
+            m.name.trim() === name.trim()
         );
+        if (found) {
+          setLocalSession({
+            memberId: found.memberId,
+            name: found.name,
+            role: found.role,
+            teamId: team.id,
+          });
+          router.push('/play');
+          return;
+        }
       }
 
-      const savedMemberId = await joinTeamRosterTx({
-        teamId: matchedTeam.id,
-        memberId,
-        name: name.trim(),
-        role,
-      });
-
-      setLocalSession({
-        memberId: savedMemberId,
-        name: name.trim(),
-        role,
-        teamId: matchedTeam.id,
-      });
-      router.push('/play');
+      throw new Error(
+        '아직 관리자가 팀에 배정하지 않은 이름/아이디입니다. 관리자에게 팀 배정을 요청해 주세요!'
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : '입장 중 오류가 발생했습니다.');
     } finally {
@@ -109,7 +212,7 @@ export default function OnboardingPage() {
   }
 
   return (
-    <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center px-5 py-8">
+    <main className="mx-auto flex min-h-[calc(100dvh-45px)] max-w-md flex-col justify-center px-5 py-8">
       <div className="mb-6 text-center space-y-1.5">
         <span className="inline-block rounded-full bg-[#3D8E96] px-3.5 py-1 text-[11px] font-extrabold text-white">
           성남 성결교회 TOV 청년부
@@ -128,103 +231,143 @@ export default function OnboardingPage() {
         </div>
       )}
 
-      <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 shadow-md space-y-4">
-        <div className="grid grid-cols-4 gap-1 rounded-2xl bg-[#F5F1E3] p-1">
-          {(
-            [
-              ['player', '플레이어'],
-              ['captain', '팀장'],
-              ['npc', 'NPC조'],
-              ['admin', '관리자'],
-            ] as Array<[UserRole, string]>
-          ).map(([r, label]) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => {
-                setRole(r);
-                setError('');
-              }}
-              className={`rounded-xl py-2 text-xs font-extrabold transition ${
-                role === r ? 'bg-white text-[#3D8E96] shadow-sm' : 'text-[#5F6F75]'
-              }`}
-            >
-              {label}
-            </button>
-          ))}
+      {checkingAuto ? (
+        <div className="rounded-3xl border border-[#E8E2D0] bg-white p-8 text-center shadow-md space-y-3">
+          <div className="mx-auto h-9 w-9 animate-spin rounded-full border-4 border-[#84CCD3]/30 border-t-[#3D8E96]" />
+          <p className="text-sm font-extrabold text-[#232F34]">TOV 회원 정보로 자동 로그인 중...</p>
         </div>
-
-        <form onSubmit={handleEnter} className="space-y-3.5">
-          <div>
-            <label className="mb-1 block text-xs font-bold text-[#5F6F75]">이름</label>
-            <input
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="실명을 입력하세요"
-              className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-sm font-bold focus:border-[#3D8E96] focus:outline-none"
-            />
-          </div>
-
-          {role === 'npc' && (
-            <div>
-              <label className="mb-1 block text-xs font-bold text-[#5F6F75]">담당 NPC 조 선택</label>
-              <select
-                value={npcSquadId}
-                onChange={(e) => setNpcSquadId(e.target.value)}
-                className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-sm font-bold"
+      ) : (
+        <div className="space-y-4">
+          {/* TOV 앱에서 넘어왔지만 아직 관리자가 팀을 배정하지 않은 상태 */}
+          {tovAutoUser && (
+            <div className="rounded-3xl border-2 border-amber-300 bg-white p-5 text-center shadow-md space-y-3">
+              <p className="text-xs font-extrabold text-[#3D8E96]">
+                ✓ TOV 앱 계정 연동됨 ({tovAutoUser.name} · {tovAutoUser.id})
+              </p>
+              <h2 className="text-base font-extrabold text-[#232F34]">팀 배정 대기 중입니다</h2>
+              <p className="text-xs leading-relaxed text-[#5F6F75]">
+                관리자가 아직 회원님을 팀에 배정하지 않았습니다.
+                <br />
+                배정이 완료되면 아래 버튼을 눌러 바로 입장하세요!
+              </p>
+              <button
+                type="button"
+                onClick={loadAndCheckAuto}
+                className="w-full rounded-2xl bg-[#3D8E96] py-3 text-sm font-extrabold text-white shadow active:scale-95"
               >
-                {(squads.length > 0
-                  ? squads
-                  : [
-                      { id: 'npc_squad_1', name: 'NPC 1조' },
-                      { id: 'npc_squad_2', name: 'NPC 2조' },
-                      { id: 'npc_squad_3', name: 'NPC 3조' },
-                      { id: 'npc_squad_4', name: 'NPC 4조' },
-                    ]
-                ).map((sq) => (
-                  <option key={sq.id} value={sq.id}>
-                    {sq.name}
-                  </option>
-                ))}
-              </select>
+                ↻ 팀 배정 상태 다시 확인
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowManualForm((v) => !v)}
+                className="text-xs font-bold text-[#5F6F75] underline"
+              >
+                {showManualForm ? '운영진/수동 입장 닫기' : '운영진(NPC · 관리자) PIN 입장 열기'}
+              </button>
             </div>
           )}
 
-          <div>
-            <label className="mb-1 block text-xs font-bold text-[#5F6F75]">
-              {role === 'admin'
-                ? '관리자 PIN (초기 0000)'
-                : role === 'npc'
-                ? 'NPC 운영진 PIN (초기 2027)'
-                : '팀 입장 코드 (1팀 1111 · 2팀 2222 · 3팀 3333 · 4팀 4444)'}
-            </label>
-            <input
-              type="password"
-              inputMode="numeric"
-              maxLength={4}
-              required
-              value={code}
-              onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, ''))}
-              placeholder="숫자 4자리"
-              className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-center font-mono text-lg font-extrabold tracking-[0.4em] focus:border-[#3D8E96] focus:outline-none"
-            />
-          </div>
+          {/* 수동 입장 폼 (직접 접속 또는 운영진 PIN 입장) */}
+          {showManualForm && (
+            <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 shadow-md space-y-4">
+              <div className="grid grid-cols-3 gap-1 rounded-2xl bg-[#F5F1E3] p-1">
+                {(
+                  [
+                    ['player', '플레이어'],
+                    ['npc', 'NPC조'],
+                    ['admin', '관리자'],
+                  ] as Array<[UserRole, string]>
+                ).map(([r, label]) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => {
+                      setRole(r);
+                      setError('');
+                    }}
+                    className={`rounded-xl py-2 text-xs font-extrabold transition ${
+                      role === r ? 'bg-white text-[#3D8E96] shadow-sm' : 'text-[#5F6F75]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
-          {error && (
-            <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-600">{error}</p>
+              <form onSubmit={handleEnter} className="space-y-3.5">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-[#5F6F75]">이름</label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="실명을 입력하세요"
+                    className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-sm font-bold focus:border-[#3D8E96] focus:outline-none"
+                  />
+                </div>
+
+                {role === 'npc' && (
+                  <div>
+                    <label className="mb-1 block text-xs font-bold text-[#5F6F75]">담당 NPC 조 선택</label>
+                    <select
+                      value={npcSquadId}
+                      onChange={(e) => setNpcSquadId(e.target.value)}
+                      className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-sm font-bold"
+                    >
+                      {(squads.length > 0
+                        ? squads
+                        : [
+                            { id: 'npc_squad_1', name: 'NPC 1조' },
+                            { id: 'npc_squad_2', name: 'NPC 2조' },
+                            { id: 'npc_squad_3', name: 'NPC 3조' },
+                            { id: 'npc_squad_4', name: 'NPC 4조' },
+                          ]
+                      ).map((sq) => (
+                        <option key={sq.id} value={sq.id}>
+                          {sq.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-[#5F6F75]">
+                    {role === 'admin'
+                      ? '관리자 PIN (초기 0000)'
+                      : role === 'npc'
+                      ? 'NPC 운영진 PIN (초기 2027)'
+                      : 'TOV 아이디 10자리 (선택 — 관리자가 배정한 팀으로 자동 입장)'}
+                  </label>
+                  <input
+                    type={role === 'player' ? 'text' : 'password'}
+                    inputMode="numeric"
+                    maxLength={role === 'player' ? 10 : 4}
+                    required={role !== 'player'}
+                    value={code}
+                    onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, ''))}
+                    placeholder={role === 'player' ? '예: 0205121234 (비워두면 이름으로 조회)' : '숫자 4자리'}
+                    className="w-full rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] px-4 py-3 text-center font-mono text-base font-extrabold tracking-widest focus:border-[#3D8E96] focus:outline-none"
+                  />
+                </div>
+
+                {error && (
+                  <p className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-bold text-rose-600">{error}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full rounded-2xl bg-[#3D8E96] py-3.5 text-sm font-extrabold text-white shadow-md active:scale-[0.98] disabled:opacity-50"
+                >
+                  {loading ? '입장 중...' : '파티 게임 입장하기 →'}
+                </button>
+              </form>
+            </div>
           )}
-
-          <button
-            type="submit"
-            disabled={loading}
-            className="w-full rounded-2xl bg-[#3D8E96] py-3.5 text-sm font-extrabold text-white shadow-md active:scale-[0.98] disabled:opacity-50"
-          >
-            {loading ? '입장 중...' : '파티 게임 입장하기 →'}
-          </button>
-        </form>
-      </div>
+        </div>
+      )}
     </main>
   );
 }
