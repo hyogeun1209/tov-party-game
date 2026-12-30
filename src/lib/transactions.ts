@@ -446,32 +446,80 @@ export async function castMvpVote(params: {
 }
 
 
-/** 8. 관리자 전용: 팀 인원 배정 (다른 팀에 있던 멤버면 자동 이동, 중복 방지) */
+/** 내부 헬퍼: NpcSquadDoc에서 staffMembers 목록 추출 (구버전 staffNames 호환) */
+function extractNpcStaffMembers(squad: NpcSquadDoc) {
+  if (Array.isArray(squad.staffMembers)) {
+    return [...squad.staffMembers];
+  }
+  const names = (squad.staffNames ?? []).filter((n) => n && !n.startsWith('운영진 '));
+  const ids = squad.staffIds ?? [];
+  return names.map((name, i) => ({
+    memberId: ids[i] || `npc_${squad.id}_${i}`,
+    name,
+  }));
+}
+
+function buildNpcStaffUpdate(list: Array<{ memberId: string; name: string }>) {
+  const staffNames: [string, string] = [
+    list[0]?.name ?? '미배정',
+    list[1]?.name ?? (list.length === 1 ? '' : '미배정'),
+  ];
+  const staffIds = list.map((m) => m.memberId);
+  return {
+    staffMembers: list,
+    staffNames,
+    staffIds,
+  };
+}
+
+/** 8. 관리자 전용: 팀 인원 배정 (다른 팀/NPC 조에 있던 멤버면 자동 이동, 중복 방지) */
 export async function assignMemberToTeamTx(params: {
   targetTeamId: string;
   allTeamIds: string[];
+  allSquadIds?: string[];
   memberId: string;
   name: string;
   role: 'player' | 'captain';
 }) {
-  const cleanId = params.memberId.trim() || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanId =
+    params.memberId.trim() || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const cleanName = params.name.trim();
   if (!cleanName) throw new Error('이름을 입력해 주세요.');
 
   const uniqueTeamIds = Array.from(new Set([...params.allTeamIds, params.targetTeamId]));
+  const uniqueSquadIds = Array.from(new Set(params.allSquadIds ?? []));
   const teamRefs = uniqueTeamIds.map((id) => doc(db, 'teams', id));
+  const squadRefs = uniqueSquadIds.map((id) => doc(db, 'npc_squads', id));
 
   return runTransaction(db, async (tx) => {
-    const snaps = await Promise.all(teamRefs.map((r) => tx.get(r)));
+    const [teamSnaps, squadSnaps] = await Promise.all([
+      Promise.all(teamRefs.map((r) => tx.get(r))),
+      Promise.all(squadRefs.map((r) => tx.get(r))),
+    ]);
+
     let preservedVotes = 0;
     let preservedScore = 0;
 
-    snaps.forEach((snap, idx) => {
+    // 1. 기존 NPC 조에 속해 있었다면 제거
+    squadSnaps.forEach((snap, idx) => {
+      if (!snap.exists()) return;
+      const sq = snap.data() as NpcSquadDoc;
+      const cur = extractNpcStaffMembers(sq);
+      const filtered = cur.filter(
+        (m) => !(m.memberId === cleanId || (cleanName && m.name.trim() === cleanName))
+      );
+      if (filtered.length !== cur.length) {
+        tx.update(squadRefs[idx], buildNpcStaffUpdate(filtered));
+      }
+    });
+
+    // 2. 팀에서 기존 항목 제거 후 대상 팀에 추가
+    teamSnaps.forEach((snap, idx) => {
       if (!snap.exists()) return;
       const team = snap.data() as TeamDoc;
       const members = [...(team.members ?? [])];
       const filtered = members.filter((m) => {
-        const isSame = m.memberId === cleanId || (cleanName && m.name === cleanName);
+        const isSame = m.memberId === cleanId || (cleanName && m.name.trim() === cleanName);
         if (isSame) {
           preservedVotes = Math.max(preservedVotes, m.mvpVotesReceived ?? 0);
           preservedScore = Math.max(preservedScore, m.contributedScore ?? 0);
@@ -494,6 +542,31 @@ export async function assignMemberToTeamTx(params: {
     });
 
     return cleanId;
+  });
+}
+
+/** 8-2. 관리자 전용: 팀 인원 이름/TOV아이디 직접 수정 */
+export async function editTeamMemberTx(params: {
+  teamId: string;
+  oldMemberId: string;
+  newMemberId: string;
+  newName: string;
+}) {
+  const cleanName = params.newName.trim();
+  if (!cleanName) throw new Error('이름을 입력해 주세요.');
+  const cleanId = params.newMemberId.trim() || params.oldMemberId;
+
+  const teamRef = doc(db, 'teams', params.teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) throw new Error('팀 정보를 찾을 수 없습니다.');
+    const team = snap.data() as TeamDoc;
+    const next = (team.members ?? []).map((m) =>
+      m.memberId === params.oldMemberId
+        ? { ...m, memberId: cleanId, name: cleanName }
+        : m
+    );
+    tx.update(teamRef, { members: next, updatedAt: serverTimestamp() });
   });
 }
 
@@ -520,6 +593,103 @@ export async function updateMemberRoleTx(teamId: string, memberId: string, role:
       m.memberId === memberId ? { ...m, role } : m
     );
     tx.update(teamRef, { members: next, updatedAt: serverTimestamp() });
+  });
+}
+
+/** 10-2. 관리자 전용: NPC 조 인원 부여 (플레이어 팀이나 다른 NPC 조에서 자동 이동) */
+export async function assignMemberToNpcTx(params: {
+  targetSquadId: string;
+  allSquadIds: string[];
+  allTeamIds: string[];
+  memberId: string;
+  name: string;
+}) {
+  const cleanId =
+    params.memberId.trim() || `npc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanName = params.name.trim();
+  if (!cleanName) throw new Error('이름을 입력해 주세요.');
+
+  const uniqueSquadIds = Array.from(new Set([...params.allSquadIds, params.targetSquadId]));
+  const uniqueTeamIds = Array.from(new Set(params.allTeamIds));
+  const squadRefs = uniqueSquadIds.map((id) => doc(db, 'npc_squads', id));
+  const teamRefs = uniqueTeamIds.map((id) => doc(db, 'teams', id));
+
+  return runTransaction(db, async (tx) => {
+    const [squadSnaps, teamSnaps] = await Promise.all([
+      Promise.all(squadRefs.map((r) => tx.get(r))),
+      Promise.all(teamRefs.map((r) => tx.get(r))),
+    ]);
+
+    // 1. 플레이어 팀에 속해 있었다면 제거
+    teamSnaps.forEach((snap, idx) => {
+      if (!snap.exists()) return;
+      const team = snap.data() as TeamDoc;
+      const members = [...(team.members ?? [])];
+      const filtered = members.filter(
+        (m) => !(m.memberId === cleanId || (cleanName && m.name.trim() === cleanName))
+      );
+      if (filtered.length !== members.length) {
+        tx.update(teamRefs[idx], { members: filtered, updatedAt: serverTimestamp() });
+      }
+    });
+
+    // 2. NPC 조에서 중복 제거 후 대상 NPC 조에 추가
+    squadSnaps.forEach((snap, idx) => {
+      if (!snap.exists()) return;
+      const sq = snap.data() as NpcSquadDoc;
+      const cur = extractNpcStaffMembers(sq);
+      const filtered = cur.filter(
+        (m) => !(m.memberId === cleanId || (cleanName && m.name.trim() === cleanName))
+      );
+
+      if (uniqueSquadIds[idx] === params.targetSquadId) {
+        filtered.push({ memberId: cleanId, name: cleanName });
+        tx.update(squadRefs[idx], buildNpcStaffUpdate(filtered));
+      } else if (filtered.length !== cur.length) {
+        tx.update(squadRefs[idx], buildNpcStaffUpdate(filtered));
+      }
+    });
+
+    return cleanId;
+  });
+}
+
+/** 10-3. 관리자 전용: NPC 인원 이름/TOV아이디 직접 수정 */
+export async function editNpcMemberTx(params: {
+  squadId: string;
+  oldMemberId: string;
+  newMemberId: string;
+  newName: string;
+}) {
+  const cleanName = params.newName.trim();
+  if (!cleanName) throw new Error('이름을 입력해 주세요.');
+  const cleanId = params.newMemberId.trim() || params.oldMemberId;
+
+  const squadRef = doc(db, 'npc_squads', params.squadId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(squadRef);
+    if (!snap.exists()) throw new Error('NPC 조 정보를 찾을 수 없습니다.');
+    const sq = snap.data() as NpcSquadDoc;
+    const cur = extractNpcStaffMembers(sq);
+    const next = cur.map((m) =>
+      m.memberId === params.oldMemberId
+        ? { memberId: cleanId, name: cleanName }
+        : m
+    );
+    tx.update(squadRef, buildNpcStaffUpdate(next));
+  });
+}
+
+/** 10-4. 관리자 전용: NPC 인원 삭제 */
+export async function removeMemberFromNpcTx(squadId: string, memberId: string) {
+  const squadRef = doc(db, 'npc_squads', squadId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(squadRef);
+    if (!snap.exists()) return;
+    const sq = snap.data() as NpcSquadDoc;
+    const cur = extractNpcStaffMembers(sq);
+    const next = cur.filter((m) => m.memberId !== memberId);
+    tx.update(squadRef, buildNpcStaffUpdate(next));
   });
 }
 

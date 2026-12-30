@@ -52,9 +52,12 @@ export default function OnboardingPage() {
         }
       }
 
-      // 2. NPC 담당자 매칭
+      // 2. NPC 담당자 매칭 (staffMembers 우선 → staffIds/staffNames 호환)
       const matchedNpc = loadedSquads.find(
         (sq) =>
+          sq.staffMembers?.some(
+            (st) => st.memberId === tovId || (tovName && st.name.trim() === tovName.trim())
+          ) ||
           sq.staffIds?.includes(tovId) ||
           (tovName && sq.staffNames?.some((sn) => sn.trim() === tovName.trim()))
       );

@@ -66,11 +66,17 @@ export interface CurrentMatchState {
   lockedAt: Timestamp | null;
 }
 
+export interface NpcStaffMember {
+  memberId: string;
+  name: string;
+}
+
 export interface NpcSquadDoc {
   id: string;
   name: string;
   staffNames: [string, string];
   staffIds?: string[];
+  staffMembers?: NpcStaffMember[];
   qrToken: string;
   location: {
     lat: number;

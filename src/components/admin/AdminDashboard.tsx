@@ -8,8 +8,12 @@ import { formatCountdown } from '@/lib/geo';
 import { calculateTeamScore, computeMvpAwards } from '@/lib/scoring';
 import { seedInitialPartyData } from '@/lib/seed';
 import {
+  assignMemberToNpcTx,
   assignMemberToTeamTx,
+  editNpcMemberTx,
+  editTeamMemberTx,
   grantBonusPointsTx,
+  removeMemberFromNpcTx,
   removeMemberFromTeamTx,
   updateMemberRoleTx,
 } from '@/lib/transactions';
@@ -63,11 +67,17 @@ export default function AdminDashboard({
   const [toastMsg, setToastMsg] = useState('');
   const [newMemberName, setNewMemberName] = useState('');
   const [newMemberTovId, setNewMemberTovId] = useState('');
-  const [newMemberTeamId, setNewMemberTeamId] = useState('');
+  const [newMemberTarget, setNewMemberTarget] = useState('');
   const [newMemberRole, setNewMemberRole] = useState<'player' | 'captain'>('player');
   const [rosterBusy, setRosterBusy] = useState(false);
 
-  const selectedAssignTeamId = newMemberTeamId || teams[0]?.id || 'team_1';
+  // 인라인 명단 수정 상태 (플레이어 & NPC 공용)
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editTovId, setEditTovId] = useState('');
+
+  const selectedAssignTarget = newMemberTarget || (teams[0] ? `team:${teams[0].id}` : 'team:team_1');
+  const isAssigningNpc = selectedAssignTarget.startsWith('npc:');
 
   const rankedTeams = useMemo(() => {
     return teams
@@ -145,19 +155,44 @@ export default function AdminDashboard({
     setToastMsg(`✅ 보너스 점수 ${bonusDelta > 0 ? '+' : ''}${bonusDelta}점이 반영되었습니다.`);
   }
 
+  function getNpcStaffList(sq: NpcSquadDoc) {
+    if (Array.isArray(sq.staffMembers)) return sq.staffMembers;
+    const names = (sq.staffNames ?? []).filter((n) => n && !n.startsWith('운영진 '));
+    const ids = sq.staffIds ?? [];
+    return names.map((name, i) => ({
+      memberId: ids[i] || `npc_${sq.id}_${i}`,
+      name,
+    }));
+  }
+
   async function handleAssignMember(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!newMemberName.trim()) return;
     setRosterBusy(true);
     try {
-      await assignMemberToTeamTx({
-        targetTeamId: selectedAssignTeamId,
-        allTeamIds: teams.map((t) => t.id),
-        memberId: newMemberTovId.replace(/[^0-9]/g, ''),
-        name: newMemberName.trim(),
-        role: newMemberRole,
-      });
-      setToastMsg(`✅ [${newMemberName.trim()}]님을 팀에 배정했습니다!`);
+      const cleanTovId = newMemberTovId.replace(/[^0-9]/g, '');
+      if (selectedAssignTarget.startsWith('npc:')) {
+        const targetSquadId = selectedAssignTarget.replace('npc:', '');
+        await assignMemberToNpcTx({
+          targetSquadId,
+          allSquadIds: squads.map((s) => s.id),
+          allTeamIds: teams.map((t) => t.id),
+          memberId: cleanTovId,
+          name: newMemberName.trim(),
+        });
+        setToastMsg(`🧭 [${newMemberName.trim()}]님에게 NPC 역할을 부여했습니다!`);
+      } else {
+        const targetTeamId = selectedAssignTarget.replace('team:', '');
+        await assignMemberToTeamTx({
+          targetTeamId,
+          allTeamIds: teams.map((t) => t.id),
+          allSquadIds: squads.map((s) => s.id),
+          memberId: cleanTovId,
+          name: newMemberName.trim(),
+          role: newMemberRole,
+        });
+        setToastMsg(`✅ [${newMemberName.trim()}]님을 팀에 배정했습니다!`);
+      }
       setNewMemberName('');
       setNewMemberTovId('');
       setNewMemberRole('player');
@@ -168,19 +203,82 @@ export default function AdminDashboard({
     }
   }
 
-  async function handleMoveMember(memberId: string, name: string, role: 'player' | 'captain', targetTeamId: string) {
+  async function handleMoveDestination(
+    memberId: string,
+    name: string,
+    role: 'player' | 'captain',
+    destValue: string
+  ) {
     setRosterBusy(true);
     try {
-      await assignMemberToTeamTx({
-        targetTeamId,
-        allTeamIds: teams.map((t) => t.id),
-        memberId,
-        name,
-        role,
-      });
-      setToastMsg(`✅ [${name}]님을 다른 팀으로 이동했습니다.`);
+      if (destValue.startsWith('npc:')) {
+        const targetSquadId = destValue.replace('npc:', '');
+        await assignMemberToNpcTx({
+          targetSquadId,
+          allSquadIds: squads.map((s) => s.id),
+          allTeamIds: teams.map((t) => t.id),
+          memberId,
+          name,
+        });
+        setToastMsg(`🧭 [${name}]님에게 NPC 역할을 부여했습니다.`);
+      } else {
+        const targetTeamId = destValue.replace('team:', '');
+        await assignMemberToTeamTx({
+          targetTeamId,
+          allTeamIds: teams.map((t) => t.id),
+          allSquadIds: squads.map((s) => s.id),
+          memberId,
+          name,
+          role,
+        });
+        setToastMsg(`✅ [${name}]님을 팀으로 이동했습니다.`);
+      }
     } catch (err) {
       setToastMsg(err instanceof Error ? err.message : '이동 실패');
+    } finally {
+      setRosterBusy(false);
+    }
+  }
+
+  function startEditMember(key: string, currentName: string, currentMemberId: string) {
+    setEditingKey(key);
+    setEditName(currentName);
+    setEditTovId(/^[0-9]{10}$/.test(currentMemberId) ? currentMemberId : '');
+  }
+
+  async function saveTeamMemberEdit(teamId: string, oldMemberId: string) {
+    if (!editName.trim()) return;
+    setRosterBusy(true);
+    try {
+      await editTeamMemberTx({
+        teamId,
+        oldMemberId,
+        newMemberId: editTovId.replace(/[^0-9]/g, '') || oldMemberId,
+        newName: editName.trim(),
+      });
+      setEditingKey(null);
+      setToastMsg(`✏️ [${editName.trim()}]님 정보가 수정되었습니다.`);
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '수정 실패');
+    } finally {
+      setRosterBusy(false);
+    }
+  }
+
+  async function saveNpcMemberEdit(squadId: string, oldMemberId: string) {
+    if (!editName.trim()) return;
+    setRosterBusy(true);
+    try {
+      await editNpcMemberTx({
+        squadId,
+        oldMemberId,
+        newMemberId: editTovId.replace(/[^0-9]/g, '') || oldMemberId,
+        newName: editName.trim(),
+      });
+      setEditingKey(null);
+      setToastMsg(`✏️ NPC [${editName.trim()}]님 정보가 수정되었습니다.`);
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '수정 실패');
     } finally {
       setRosterBusy(false);
     }
@@ -195,6 +293,12 @@ export default function AdminDashboard({
     if (!confirm(`[${name}]님을 팀에서 제외할까요?`)) return;
     await removeMemberFromTeamTx(teamId, memberId);
     setToastMsg(`🗑️ [${name}]님을 팀에서 제외했습니다.`);
+  }
+
+  async function handleRemoveNpcMember(squadId: string, memberId: string, name: string) {
+    if (!confirm(`NPC [${name}]님을 제외할까요?`)) return;
+    await removeMemberFromNpcTx(squadId, memberId);
+    setToastMsg(`🗑️ NPC [${name}]님을 제외했습니다.`);
   }
 
   function exportCsvReport() {
@@ -286,16 +390,23 @@ export default function AdminDashboard({
         </div>
       </div>
 
-      {/* 1.5 플레이어 팀 인원 배정 (관리자 전용) */}
+      {/* 1.5 명단 관리 · 팀 배정 · NPC 부여 (관리자 전용) */}
       <div className="rounded-3xl border-2 border-[#84CCD3]/70 bg-white p-5 shadow-sm space-y-4">
         <div>
-          <h2 className="text-base font-extrabold text-[#232F34]">👥 플레이어 팀 인원 배정 (관리자 설정)</h2>
+          <h2 className="text-base font-extrabold text-[#232F34]">
+            👥 명단 수정 · 팀 배정 · NPC 부여 (관리자 설정)
+          </h2>
           <p className="text-xs text-[#5F6F75] mt-0.5">
-            이름과 기존 TOV 앱 아이디(10자리)를 등록해 두면, 회원이 TOV 앱에서 넘어올 때 해당 팀으로 <strong>자동 로그인</strong>됩니다.
+            이름과 TOV 아이디(10자리)를 등록·수정해 두면, TOV 앱에서 넘어올 때 배정된{' '}
+            <strong>팀(/play)</strong> 또는 <strong>NPC 콘솔(/npc)</strong>로 자동 로그인됩니다.
           </p>
         </div>
 
-        <form onSubmit={handleAssignMember} className="grid grid-cols-1 gap-2 sm:grid-cols-12 bg-[#FDFBF5] p-3.5 rounded-2xl border border-[#E8E2D0]">
+        {/* 신규 배정 폼 (플레이어 팀 + NPC 조 통합) */}
+        <form
+          onSubmit={handleAssignMember}
+          className="grid grid-cols-1 gap-2 sm:grid-cols-12 bg-[#FDFBF5] p-3.5 rounded-2xl border border-[#E8E2D0]"
+        >
           <input
             type="text"
             required
@@ -314,102 +425,321 @@ export default function AdminDashboard({
             className="sm:col-span-3 rounded-xl border border-[#E8E2D0] bg-white px-3 py-2 font-mono text-xs font-bold"
           />
           <select
-            value={selectedAssignTeamId}
-            onChange={(e) => setNewMemberTeamId(e.target.value)}
-            className="sm:col-span-2 rounded-xl border border-[#E8E2D0] bg-white px-2.5 py-2 text-xs font-bold"
+            value={selectedAssignTarget}
+            onChange={(e) => setNewMemberTarget(e.target.value)}
+            className="sm:col-span-3 rounded-xl border border-[#E8E2D0] bg-white px-2.5 py-2 text-xs font-bold"
           >
-            {teams.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
+            <optgroup label="👥 플레이어 팀">
+              {teams.map((t) => (
+                <option key={t.id} value={`team:${t.id}`}>
+                  {t.name}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="🧭 NPC 부여 (2인 1조)">
+              {squads.map((sq) => (
+                <option key={sq.id} value={`npc:${sq.id}`}>
+                  🧭 {sq.name}
+                </option>
+              ))}
+            </optgroup>
           </select>
-          <select
-            value={newMemberRole}
-            onChange={(e) => setNewMemberRole(e.target.value as 'player' | 'captain')}
-            className="sm:col-span-2 rounded-xl border border-[#E8E2D0] bg-white px-2.5 py-2 text-xs font-bold"
-          >
-            <option value="player">팀원</option>
-            <option value="captain">👑 팀장</option>
-          </select>
+
+          {isAssigningNpc ? (
+            <div className="sm:col-span-1 flex items-center justify-center rounded-xl bg-[#E4F4F6] text-[11px] font-extrabold text-[#3D8E96]">
+              NPC
+            </div>
+          ) : (
+            <select
+              value={newMemberRole}
+              onChange={(e) => setNewMemberRole(e.target.value as 'player' | 'captain')}
+              className="sm:col-span-1 rounded-xl border border-[#E8E2D0] bg-white px-1.5 py-2 text-xs font-bold"
+            >
+              <option value="player">팀원</option>
+              <option value="captain">👑팀장</option>
+            </select>
+          )}
+
           <button
             type="submit"
             disabled={rosterBusy}
             className="sm:col-span-2 rounded-xl bg-[#3D8E96] py-2 text-xs font-extrabold text-white shadow-sm disabled:opacity-50"
           >
-            + 배정
+            {isAssigningNpc ? '+ NPC 부여' : '+ 팀 배정'}
           </button>
         </form>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-          {teams.map((t) => (
-            <div key={t.id} className="rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3.5 space-y-2">
-              <div className="flex items-center justify-between">
-                <p className="text-xs font-extrabold text-[#232F34] flex items-center gap-1.5">
-                  <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.color }} />
-                  {t.name}
-                </p>
-                <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-[#3D8E96] border border-[#E8E2D0]">
-                  {(t.members ?? []).length}명
-                </span>
-              </div>
-
-              {(t.members ?? []).length === 0 ? (
-                <p className="py-3 text-center text-[11px] text-[#8D9B9F]">배정된 인원이 없습니다.</p>
-              ) : (
-                <div className="space-y-1.5">
-                  {(t.members ?? []).map((m) => (
-                    <div
-                      key={m.memberId}
-                      className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl bg-white px-2.5 py-2 text-xs border border-[#E8E2D0]"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-extrabold text-[#232F34]">
-                          {m.role === 'captain' ? '👑 ' : ''}
-                          {m.name}
-                        </span>
-                        {/^[0-9]{10}$/.test(m.memberId) && (
-                          <span className="ml-1.5 font-mono text-[10px] text-[#8D9B9F]">{m.memberId}</span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleCaptain(t.id, m.memberId, m.role)}
-                          className={`rounded-lg px-2 py-1 text-[10px] font-bold ${
-                            m.role === 'captain'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-gray-100 text-gray-600'
-                          }`}
-                        >
-                          {m.role === 'captain' ? '팀장 해제' : '팀장 지정'}
-                        </button>
-                        <select
-                          aria-label="팀 이동"
-                          value={t.id}
-                          onChange={(e) => handleMoveMember(m.memberId, m.name, m.role, e.target.value)}
-                          className="rounded-lg border border-[#E8E2D0] bg-[#FDFBF5] px-1.5 py-1 text-[10px] font-bold"
-                        >
-                          {teams.map((opt) => (
-                            <option key={opt.id} value={opt.id}>
-                              {opt.name.split('·')[0].trim()}
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveMember(t.id, m.memberId, m.name)}
-                          className="rounded-lg bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-500"
-                        >
-                          삭제
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+        {/* 플레이어 4팀 명단 */}
+        <div className="space-y-2">
+          <p className="text-xs font-extrabold text-[#3D8E96]">👥 플레이어 팀 명단 (수정 · 팀장 · 팀/NPC 전환)</p>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {teams.map((t) => (
+              <div key={t.id} className="rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <p className="text-xs font-extrabold text-[#232F34] flex items-center gap-1.5">
+                    <span
+                      className="inline-block h-2.5 w-2.5 rounded-full"
+                      style={{ backgroundColor: t.color }}
+                    />
+                    {t.name}
+                  </p>
+                  <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-[#3D8E96] border border-[#E8E2D0]">
+                    {(t.members ?? []).length}명
+                  </span>
                 </div>
-              )}
-            </div>
-          ))}
+
+                {(t.members ?? []).length === 0 ? (
+                  <p className="py-3 text-center text-[11px] text-[#8D9B9F]">배정된 인원이 없습니다.</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {(t.members ?? []).map((m) => {
+                      const rowKey = `team:${t.id}:${m.memberId}`;
+                      const isEditing = editingKey === rowKey;
+                      return (
+                        <div
+                          key={m.memberId}
+                          className="rounded-xl bg-white px-2.5 py-2 text-xs border border-[#E8E2D0] space-y-1.5"
+                        >
+                          {isEditing ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={editName}
+                                onChange={(e) => setEditName(e.target.value)}
+                                placeholder="이름"
+                                className="w-24 rounded-lg border border-[#3D8E96] px-2 py-1 text-xs font-bold"
+                              />
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={10}
+                                value={editTovId}
+                                onChange={(e) => setEditTovId(e.target.value.replace(/[^0-9]/g, ''))}
+                                placeholder="TOV ID 10자리"
+                                className="w-28 rounded-lg border border-[#3D8E96] px-2 py-1 font-mono text-[11px] font-bold"
+                              />
+                              <button
+                                type="button"
+                                disabled={rosterBusy}
+                                onClick={() => saveTeamMemberEdit(t.id, m.memberId)}
+                                className="rounded-lg bg-[#3D8E96] px-2.5 py-1 text-[10px] font-extrabold text-white"
+                              >
+                                저장
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingKey(null)}
+                                className="rounded-lg bg-gray-100 px-2 py-1 text-[10px] font-bold text-gray-500"
+                              >
+                                취소
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="min-w-0">
+                                <span className="font-extrabold text-[#232F34]">
+                                  {m.role === 'captain' ? '👑 ' : ''}
+                                  {m.name}
+                                </span>
+                                {/^[0-9]{10}$/.test(m.memberId) && (
+                                  <span className="ml-1.5 font-mono text-[10px] text-[#8D9B9F]">
+                                    {m.memberId}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditMember(rowKey, m.name, m.memberId)}
+                                  className="rounded-lg bg-[#E4F4F6] px-2 py-1 text-[10px] font-bold text-[#3D8E96]"
+                                >
+                                  ✏️ 수정
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleCaptain(t.id, m.memberId, m.role)}
+                                  className={`rounded-lg px-2 py-1 text-[10px] font-bold ${
+                                    m.role === 'captain'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-gray-100 text-gray-600'
+                                  }`}
+                                >
+                                  {m.role === 'captain' ? '팀장 해제' : '팀장'}
+                                </button>
+                                <select
+                                  aria-label="팀 또는 NPC로 이동"
+                                  value={`team:${t.id}`}
+                                  onChange={(e) =>
+                                    handleMoveDestination(m.memberId, m.name, m.role, e.target.value)
+                                  }
+                                  className="rounded-lg border border-[#E8E2D0] bg-[#FDFBF5] px-1.5 py-1 text-[10px] font-bold"
+                                >
+                                  <optgroup label="팀 이동">
+                                    {teams.map((opt) => (
+                                      <option key={opt.id} value={`team:${opt.id}`}>
+                                        {opt.name.split('·')[0].trim()}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                  <optgroup label="NPC 부여">
+                                    {squads.map((sq) => (
+                                      <option key={sq.id} value={`npc:${sq.id}`}>
+                                        🧭 {sq.name.split('(')[0].trim()}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveMember(t.id, m.memberId, m.name)}
+                                  className="rounded-lg bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-500"
+                                >
+                                  삭제
+                                </button>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* NPC 4조 명단 */}
+        <div className="space-y-2 pt-2 border-t border-[#E8E2D0]">
+          <p className="text-xs font-extrabold text-[#232F34]">
+            🧭 NPC 4조 인원 배정 (배정된 인원은 TOV 앱에서 넘어올 때 NPC 콘솔로 자동 로그인)
+          </p>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            {squads.map((sq) => {
+              const staffList = getNpcStaffList(sq);
+              return (
+                <div
+                  key={sq.id}
+                  className="rounded-2xl border border-[#84CCD3]/50 bg-[#E4F4F6]/30 p-3.5 space-y-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <p className="text-xs font-extrabold text-[#232F34]">🧭 {sq.name}</p>
+                      <p className="text-[10.5px] text-[#5F6F75]">코드 {sq.qrToken}</p>
+                    </div>
+                    <span className="rounded-full bg-white px-2 py-0.5 text-[11px] font-bold text-[#3D8E96] border border-[#84CCD3]/40">
+                      {staffList.length}명
+                    </span>
+                  </div>
+
+                  {staffList.length === 0 ? (
+                    <p className="py-2.5 text-center text-[11px] text-[#8D9B9F]">
+                      배정된 NPC가 없습니다. 위 폼이나 팀 명단에서 NPC를 부여해 주세요.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {staffList.map((st) => {
+                        const rowKey = `npc:${sq.id}:${st.memberId}`;
+                        const isEditing = editingKey === rowKey;
+                        return (
+                          <div
+                            key={st.memberId}
+                            className="rounded-xl bg-white px-2.5 py-2 text-xs border border-[#E8E2D0]"
+                          >
+                            {isEditing ? (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editName}
+                                  onChange={(e) => setEditName(e.target.value)}
+                                  placeholder="이름"
+                                  className="w-24 rounded-lg border border-[#3D8E96] px-2 py-1 text-xs font-bold"
+                                />
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={10}
+                                  value={editTovId}
+                                  onChange={(e) => setEditTovId(e.target.value.replace(/[^0-9]/g, ''))}
+                                  placeholder="TOV ID 10자리"
+                                  className="w-28 rounded-lg border border-[#3D8E96] px-2 py-1 font-mono text-[11px] font-bold"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={rosterBusy}
+                                  onClick={() => saveNpcMemberEdit(sq.id, st.memberId)}
+                                  className="rounded-lg bg-[#3D8E96] px-2.5 py-1 text-[10px] font-extrabold text-white"
+                                >
+                                  저장
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingKey(null)}
+                                  className="rounded-lg bg-gray-100 px-2 py-1 text-[10px] font-bold text-gray-500"
+                                >
+                                  취소
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <div className="min-w-0">
+                                  <span className="font-extrabold text-[#232F34]">🧭 {st.name}</span>
+                                  {/^[0-9]{10}$/.test(st.memberId) && (
+                                    <span className="ml-1.5 font-mono text-[10px] text-[#8D9B9F]">
+                                      {st.memberId}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => startEditMember(rowKey, st.name, st.memberId)}
+                                    className="rounded-lg bg-[#E4F4F6] px-2 py-1 text-[10px] font-bold text-[#3D8E96]"
+                                  >
+                                    ✏️ 수정
+                                  </button>
+                                  <select
+                                    aria-label="NPC 조 이동 또는 팀 전환"
+                                    value={`npc:${sq.id}`}
+                                    onChange={(e) =>
+                                      handleMoveDestination(st.memberId, st.name, 'player', e.target.value)
+                                    }
+                                    className="rounded-lg border border-[#E8E2D0] bg-[#FDFBF5] px-1.5 py-1 text-[10px] font-bold"
+                                  >
+                                    <optgroup label="NPC 조 이동">
+                                      {squads.map((optSq) => (
+                                        <option key={optSq.id} value={`npc:${optSq.id}`}>
+                                          🧭 {optSq.name.split('(')[0].trim()}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                    <optgroup label="플레이어 팀 전환">
+                                      {teams.map((optT) => (
+                                        <option key={optT.id} value={`team:${optT.id}`}>
+                                          {optT.name.split('·')[0].trim()}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveNpcMember(sq.id, st.memberId, st.name)}
+                                    className="rounded-lg bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-500"
+                                  >
+                                    삭제
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
 
