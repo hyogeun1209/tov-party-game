@@ -31,10 +31,44 @@ export default function OnboardingPage() {
     async (
       tovId: string,
       tovName: string,
+      tovRole: string,
+      tovSquad: string,
       loadedSession: GameSession | null,
       loadedTeams: TeamDoc[],
       loadedSquads: NpcSquadDoc[]
     ): Promise<boolean> => {
+      // 0-A. 기존 TOV 앱에서 [총괄 관리자] 역할을 부여받은 경우 즉시 관리자 콘솔 입장
+      if (tovRole === 'admin') {
+        setLocalSession({
+          memberId: tovId,
+          name: tovName || '총괄 관리자',
+          role: 'admin',
+        });
+        router.replace('/admin');
+        return true;
+      }
+
+      // 0-B. 기존 TOV 앱에서 [매니저(NPC)] 역할을 부여받은 경우 즉시 NPC 콘솔 입장
+      if (tovRole === 'npc') {
+        const matchedSquad =
+          loadedSquads.find((sq) => sq.id === tovSquad) ||
+          loadedSquads.find(
+            (sq) =>
+              sq.staffMembers?.some(
+                (st) => st.memberId === tovId || (tovName && st.name.trim() === tovName.trim())
+              ) ||
+              sq.staffIds?.includes(tovId)
+          );
+        setLocalSession({
+          memberId: tovId,
+          name: tovName || '매니저(NPC)',
+          role: 'npc',
+          npcSquadId: matchedSquad?.id || tovSquad || 'npc_squad_1',
+        });
+        router.replace('/npc');
+        return true;
+      }
+
       // 1. 관리자가 팀에 배정한 플레이어/팀장 매칭 (TOV ID 우선, 없으면 이름 매칭)
       for (const team of loadedTeams) {
         const matched = (team.members ?? []).find(
@@ -116,18 +150,26 @@ export default function OnboardingPage() {
       // URL 파라미터 또는 sessionStorage에서 TOV 앱 전달 정보 확인
       let incomingId = '';
       let incomingName = '';
+      let incomingRole = '';
+      let incomingSquad = '';
       if (typeof window !== 'undefined') {
         const sp = new URLSearchParams(window.location.search);
         incomingId = (sp.get('tovId') || '').replace(/[^0-9]/g, '');
         incomingName = (sp.get('tovName') || '').trim();
+        incomingRole = (sp.get('tovRole') || '').trim();
+        incomingSquad = (sp.get('tovSquad') || '').trim();
 
         if (incomingId) {
           window.sessionStorage.setItem('tov_auto_id', incomingId);
           window.sessionStorage.setItem('tov_auto_name', incomingName);
+          window.sessionStorage.setItem('tov_auto_role', incomingRole);
+          window.sessionStorage.setItem('tov_auto_squad', incomingSquad);
           window.history.replaceState({}, '', '/');
         } else {
           incomingId = window.sessionStorage.getItem('tov_auto_id') || '';
           incomingName = window.sessionStorage.getItem('tov_auto_name') || '';
+          incomingRole = window.sessionStorage.getItem('tov_auto_role') || '';
+          incomingSquad = window.sessionStorage.getItem('tov_auto_squad') || '';
         }
       }
 
@@ -137,6 +179,8 @@ export default function OnboardingPage() {
         const loggedIn = await tryAutoLoginWithTovId(
           incomingId,
           incomingName,
+          incomingRole,
+          incomingSquad,
           loadedSession,
           loadedTeams,
           loadedSquads
