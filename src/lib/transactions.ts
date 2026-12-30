@@ -1,10 +1,12 @@
 import {
   collection,
   doc,
+  getDocs,
   runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
+  writeBatch,
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { rollPairRewardTypes, rollSingleRewardType } from './rewards';
@@ -759,5 +761,110 @@ export async function manualAssignMissionTx(params: {
       },
     });
     return { matchId, rewardType: assignedReward };
+  });
+}
+
+
+/** 12. 관리자 전용: 미션 로그(match_logs) 전체 초기화 */
+export async function clearMatchLogsTx(): Promise<number> {
+  const snap = await getDocs(collection(db, 'match_logs'));
+  if (snap.empty) return 0;
+
+  const docs = snap.docs;
+  const CHUNK_SIZE = 450;
+  for (let i = 0; i < docs.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    docs.slice(i, i + CHUNK_SIZE).forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  }
+  return docs.length;
+}
+
+/** 13. 관리자 테스트용: 특정 팀 인벤토리에 아이템 1개 지급 */
+export async function grantTestItemTx(teamId: string, itemId: string) {
+  const teamRef = doc(db, 'teams', teamId);
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) throw new Error('팀 정보를 찾을 수 없습니다.');
+    const team = snap.data() as TeamDoc;
+    const nextInv = { ...(team.inventory ?? {}) };
+    nextInv[itemId] = (nextInv[itemId] ?? 0) + 1;
+    tx.update(teamRef, {
+      inventory: nextInv,
+      updatedAt: serverTimestamp(),
+    });
+  });
+}
+
+/** 14. 팀 인벤토리 아이템 사용 (BUFF → 활성 버프 발동, NORMAL → 소모 및 사용 로그 기록) */
+export async function useTeamItemTx(params: {
+  teamId: string;
+  item: ItemDoc;
+  usedBy: string;
+}): Promise<{ message: string }> {
+  const teamRef = doc(db, 'teams', params.teamId);
+
+  if (params.item.category === 'SET_PIECE') {
+    throw new Error('세트 조각은 수집용 아이템입니다. 모아서 세트 보너스를 받거나 쉬는 시간에 거래하세요!');
+  }
+
+  return runTransaction(db, async (tx) => {
+    const snap = await tx.get(teamRef);
+    if (!snap.exists()) throw new Error('팀 정보를 찾을 수 없습니다.');
+    const team = snap.data() as TeamDoc;
+    const nextInv = { ...(team.inventory ?? {}) };
+    const currentQty = nextInv[params.item.id] ?? 0;
+
+    if (currentQty < 1) {
+      throw new Error('보유 중인 아이템 수량이 부족합니다.');
+    }
+
+    nextInv[params.item.id] = currentQty - 1;
+    if (nextInv[params.item.id] <= 0) {
+      delete nextInv[params.item.id];
+    }
+
+    const nextBuffs = [...(team.activeBuffs ?? [])];
+    let message = '';
+
+    if (params.item.category === 'BUFF') {
+      const mult = params.item.buffMultiplier ?? 2;
+      nextBuffs.push({
+        itemId: params.item.id,
+        name: params.item.name,
+        multiplier: mult,
+        remainingUses: 1,
+      });
+      message = `${params.item.icon} [${params.item.name}] 발동! 다음 미션 승리 점수가 ${mult}배로 적용됩니다.`;
+    } else {
+      message = `${params.item.icon} [${params.item.name}] 사용 완료! 운영진에게 이 화면을 보여주세요.`;
+    }
+
+    tx.update(teamRef, {
+      inventory: nextInv,
+      activeBuffs: nextBuffs,
+      updatedAt: serverTimestamp(),
+    });
+
+    // 사용 내역을 미션 로그에 함께 기록해 관리자가 실시간 확인 가능
+    const logRef = doc(collection(db, 'match_logs'));
+    tx.set(logRef, {
+      id: logRef.id,
+      npcSquadId: 'item_use',
+      npcSquadName: '아이템 사용',
+      teamId: team.id,
+      teamName: team.name,
+      cardId: params.item.id,
+      cardTitle: `${params.item.icon} ${params.item.name} 사용`,
+      result: 'WIN',
+      scoreDelta: 0,
+      grantedItemIds: [],
+      mvpMemberId: null,
+      mvpMemberName: params.usedBy,
+      recordedBy: params.usedBy,
+      createdAt: serverTimestamp(),
+    });
+
+    return { message };
   });
 }

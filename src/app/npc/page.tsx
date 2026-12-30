@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { collection, doc, onSnapshot } from 'firebase/firestore';
 import NpcConsole from '@/components/game/NpcConsole';
 import { db, ensureFirebaseAuth } from '@/lib/firebase';
-import { clearLocalSession, getLocalSession } from '@/lib/session-store';
+import { clearLocalSession, exitAdminTestMode, getAdminBackupSession, getLocalSession } from '@/lib/session-store';
 import { GameCardDoc, GameSession, ItemDoc, LocalUserSession, NpcSquadDoc, TeamDoc } from '@/types/game';
 
 export default function NpcPage() {
@@ -17,6 +17,7 @@ export default function NpcPage() {
   const [cards, setCards] = useState<Record<string, GameCardDoc>>({});
   const [items, setItems] = useState<Record<string, ItemDoc>>({});
   const [nowMs, setNowMs] = useState(0);
+  const [isAdminTest, setIsAdminTest] = useState(false);
 
   useEffect(() => {
     const local = getLocalSession();
@@ -25,6 +26,7 @@ export default function NpcPage() {
       return;
     }
     setUser(local);
+    setIsAdminTest(Boolean(getAdminBackupSession()));
     ensureFirebaseAuth();
 
     const squadId = local.npcSquadId ?? 'npc_squad_1';
@@ -60,6 +62,21 @@ export default function NpcPage() {
 
   return (
     <div className="mx-auto min-h-dvh max-w-lg px-4 py-4 space-y-4">
+      {isAdminTest && (
+        <div className="flex items-center justify-between gap-2 rounded-2xl bg-amber-300 px-4 py-2.5 text-xs font-extrabold text-[#232F34] shadow-sm">
+          <span>🧪 관리자 테스트 모드 (NPC)</span>
+          <button
+            type="button"
+            onClick={() => {
+              exitAdminTestMode();
+              router.replace('/admin');
+            }}
+            className="rounded-lg bg-[#232F34] px-3 py-1 text-[11px] font-extrabold text-white"
+          >
+            ← 관리자로 복귀
+          </button>
+        </div>
+      )}
       <header className="flex items-center justify-between">
         <h1 className="text-base font-extrabold text-[#232F34]">🧭 NPC 진행 콘솔</h1>
         <button

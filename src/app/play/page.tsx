@@ -11,7 +11,7 @@ import { db, ensureFirebaseAuth } from '@/lib/firebase';
 import { formatCountdown } from '@/lib/geo';
 import { getRewardBadgeMeta } from '@/lib/rewards';
 import { calculateTeamScore } from '@/lib/scoring';
-import { clearLocalSession, getLocalSession } from '@/lib/session-store';
+import { clearLocalSession, exitAdminTestMode, getAdminBackupSession, getLocalSession } from '@/lib/session-store';
 import {
   castMvpVote,
   claimEmergencyMissionTx,
@@ -42,6 +42,7 @@ export default function PlayerMainPage() {
   const [nowMs, setNowMs] = useState(0);
   const [toast, setToast] = useState('');
   const [votedTarget, setVotedTarget] = useState('');
+  const [isAdminTest, setIsAdminTest] = useState(false);
 
   useEffect(() => {
     const local = getLocalSession();
@@ -50,6 +51,7 @@ export default function PlayerMainPage() {
       return;
     }
     setUser(local);
+    setIsAdminTest(Boolean(getAdminBackupSession()));
     ensureFirebaseAuth();
 
     const initTick = setTimeout(() => setNowMs(Date.now()), 0);
@@ -153,6 +155,21 @@ export default function PlayerMainPage() {
 
   return (
     <div className="mx-auto flex min-h-dvh max-w-md flex-col pb-24">
+      {isAdminTest && (
+        <div className="flex items-center justify-between gap-2 bg-amber-300 px-4 py-2 text-xs font-extrabold text-[#232F34]">
+          <span>🧪 관리자 테스트 모드 (플레이어)</span>
+          <button
+            type="button"
+            onClick={() => {
+              exitAdminTestMode();
+              router.replace('/admin');
+            }}
+            className="rounded-lg bg-[#232F34] px-2.5 py-1 text-[11px] font-extrabold text-white"
+          >
+            ← 관리자로 복귀
+          </button>
+        </div>
+      )}
       {/* 상단 고정 헤더 */}
       <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#E8E2D0] bg-[#F5F1E3]/95 px-4 py-3 backdrop-blur-md">
         <div>

@@ -20,6 +20,7 @@ interface Props {
   }) => Promise<void>;
   onAcceptTrade: (tradeId: string) => Promise<void>;
   onRejectTrade: (tradeId: string) => Promise<void>;
+  onUseItem?: (item: ItemDoc) => Promise<string | void>;
 }
 
 export default function InventoryTradePanel({
@@ -31,6 +32,7 @@ export default function InventoryTradePanel({
   onCreateTrade,
   onAcceptTrade,
   onRejectTrade,
+  onUseItem,
 }: Props) {
   const breakdown = useMemo(() => calculateTeamScore(myTeam, catalog), [myTeam, catalog]);
   const isBreakTime = phase === 'BREAK';
@@ -43,6 +45,23 @@ export default function InventoryTradePanel({
   const [offerPoints, setOfferPoints] = useState(50);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
+  const [itemMsg, setItemMsg] = useState('');
+  const [usingItemId, setUsingItemId] = useState<string | null>(null);
+
+  async function handleUseItemClick(item: ItemDoc) {
+    if (!onUseItem) return;
+    if (!confirm(`${item.icon} [${item.name}] 아이템 1개를 지금 사용할까요?`)) return;
+    setUsingItemId(item.id);
+    setItemMsg('');
+    try {
+      const resMsg = await onUseItem(item);
+      setItemMsg(resMsg || `✅ ${item.icon} [${item.name}] 사용 완료!`);
+    } catch (err) {
+      setItemMsg(err instanceof Error ? `⚠️ ${err.message}` : '⚠️ 아이템 사용에 실패했습니다.');
+    } finally {
+      setUsingItemId(null);
+    }
+  }
 
   const myOwnedEntries = Object.entries(myTeam.inventory ?? {}).filter(([, qty]) => qty > 0);
   const selectedTargetTeam = otherTeams.find((t) => t.id === targetTeamId) ?? otherTeams[0];
@@ -152,30 +171,61 @@ export default function InventoryTradePanel({
 
       {/* 보유 전체 인벤토리 */}
       <div className="rounded-3xl border border-[#E8E2D0] bg-white p-4 space-y-2.5">
-        <h3 className="text-sm font-extrabold text-[#232F34]">🎒 우리 팀 인벤토리 ({myOwnedEntries.length}종)</h3>
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-extrabold text-[#232F34]">🎒 우리 팀 인벤토리 ({myOwnedEntries.length}종)</h3>
+          <span className="text-[10.5px] font-bold text-[#8D9B9F]">일반·버프 아이템 사용 가능</span>
+        </div>
+        {itemMsg && (
+          <div className="rounded-2xl border border-[#84CCD3] bg-[#E4F4F6] px-3.5 py-2.5 text-xs font-extrabold text-[#3D8E96]">
+            {itemMsg}
+          </div>
+        )}
         {myOwnedEntries.length === 0 ? (
           <p className="py-4 text-center text-xs text-[#8D9B9F]">아직 획득한 아이템이 없습니다.</p>
         ) : (
           <div className="grid grid-cols-2 gap-2">
             {myOwnedEntries.map(([itemId, qty]) => {
               const item = catalog[itemId];
+              const canUse = Boolean(
+                onUseItem && item && (item.category === 'NORMAL' || item.category === 'BUFF')
+              );
               return (
                 <div
                   key={itemId}
-                  className="rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3 text-xs"
+                  className="flex flex-col justify-between rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3 text-xs space-y-2"
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xl">{item?.icon ?? '🎁'}</span>
-                    <span className="rounded-full bg-[#E4F4F6] px-2 py-0.5 text-[11px] font-extrabold text-[#3D8E96]">
-                      ×{qty}
-                    </span>
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xl">{item?.icon ?? '🎁'}</span>
+                      <span className="rounded-full bg-[#E4F4F6] px-2 py-0.5 text-[11px] font-extrabold text-[#3D8E96]">
+                        ×{qty}
+                      </span>
+                    </div>
+                    <p className="mt-1.5 font-extrabold text-[#232F34]">{item?.name ?? itemId}</p>
+                    <p className="mt-0.5 text-[10.5px] text-[#5F6F75] leading-snug">
+                      {item?.category === 'SET_PIECE'
+                        ? `기본 ${item.pieceScore}점 (중복 제외)`
+                        : item?.description}
+                    </p>
                   </div>
-                  <p className="mt-1.5 font-extrabold text-[#232F34]">{item?.name ?? itemId}</p>
-                  <p className="mt-0.5 text-[10.5px] text-[#5F6F75]">
-                    {item?.category === 'SET_PIECE'
-                      ? `기본 ${item.pieceScore}점 (중복 제외)`
-                      : item?.description}
-                  </p>
+                  {canUse && item ? (
+                    <button
+                      type="button"
+                      disabled={usingItemId === item.id}
+                      onClick={() => handleUseItemClick(item)}
+                      className="w-full rounded-xl bg-[#3D8E96] py-2 text-[11px] font-extrabold text-white shadow-sm active:scale-95 disabled:opacity-50"
+                    >
+                      {usingItemId === item.id
+                        ? '사용 중...'
+                        : item.category === 'BUFF'
+                        ? '⚡ 버프 발동'
+                        : '✨ 사용하기'}
+                    </button>
+                  ) : (
+                    <span className="inline-block rounded-lg bg-white px-2 py-1 text-center text-[10px] font-bold text-[#8D9B9F] border border-[#E8E2D0]">
+                      🧩 수집·거래용 조각
+                    </span>
+                  )}
                 </div>
               );
             })}

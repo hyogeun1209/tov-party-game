@@ -1,21 +1,26 @@
 'use client';
 
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useMemo, useState } from 'react';
 import { collection, doc, serverTimestamp, setDoc, Timestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase';
 import { formatCountdown } from '@/lib/geo';
 import { calculateTeamScore, computeMvpAwards } from '@/lib/scoring';
 import { seedInitialPartyData } from '@/lib/seed';
+import { enterAdminTestMode } from '@/lib/session-store';
 import {
   assignMemberToNpcTx,
   assignMemberToTeamTx,
+  clearMatchLogsTx,
   editNpcMemberTx,
   editTeamMemberTx,
   grantBonusPointsTx,
+  grantTestItemTx,
   removeMemberFromNpcTx,
   removeMemberFromTeamTx,
   updateMemberRoleTx,
+  useTeamItemTx,
 } from '@/lib/transactions';
 import {
   EmergencyMissionDoc,
@@ -55,6 +60,17 @@ export default function AdminDashboard({
   votes,
   nowMs,
 }: Props) {
+  const router = useRouter();
+  const [activeTab, setActiveTab] = useState<'ops' | 'test'>('ops');
+  const [clearingLogs, setClearingLogs] = useState(false);
+
+  // 테스트 탭 상태
+  const [testTeamId, setTestTeamId] = useState('');
+  const [testPlayerRole, setTestPlayerRole] = useState<'captain' | 'player'>('captain');
+  const [testNpcSquadId, setTestNpcSquadId] = useState('');
+  const [testItemId, setTestItemId] = useState('');
+  const [testBusy, setTestBusy] = useState(false);
+
   const [timerMin, setTimerMin] = useState(30);
   const [emTitle, setEmTitle] = useState('목사님의 긴급 호출!!');
   const [emDesc, setEmDesc] = useState('10분 안에 교회 2층 본당으로 집결해 목사님과 팀 단체 셀카를 찍고 코드를 받으세요!');
@@ -301,6 +317,91 @@ export default function AdminDashboard({
     setToastMsg(`🗑️ NPC [${name}]님을 제외했습니다.`);
   }
 
+  const itemList = Object.values(items);
+  const activeTestTeamId = testTeamId || teams[0]?.id || 'team_1';
+  const activeTestTeam = teams.find((t) => t.id === activeTestTeamId) ?? teams[0] ?? null;
+  const activeTestSquadId = testNpcSquadId || squads[0]?.id || 'npc_squad_1';
+  const activeTestItemId = testItemId || itemList[0]?.id || 'buff_double_score';
+
+  async function handleClearLogs() {
+    if (logs.length === 0) return;
+    if (
+      !confirm(
+        `기록된 미션 로그 ${logs.length}건을 모두 초기화(삭제)할까요?\n(팀 점수와 인벤토리는 유지됩니다)`
+      )
+    ) {
+      return;
+    }
+    setClearingLogs(true);
+    try {
+      const deleted = await clearMatchLogsTx();
+      setToastMsg(`🗑️ 미션 로그 ${deleted}건이 초기화되었습니다.`);
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '미션 로그 초기화 실패');
+    } finally {
+      setClearingLogs(false);
+    }
+  }
+
+  function launchPlayerTest(path: '/play' | '/play/inventory') {
+    if (!activeTestTeam) return setToastMsg('테스트할 팀이 없습니다. 먼저 초기 데이터를 생성해 주세요.');
+    enterAdminTestMode({
+      memberId: `test_admin_${activeTestTeam.id}`,
+      name: `관리자(테스트·${testPlayerRole === 'captain' ? '팀장' : '팀원'})`,
+      role: testPlayerRole,
+      teamId: activeTestTeam.id,
+    });
+    router.push(path);
+  }
+
+  function launchNpcTest() {
+    const sq = squads.find((s) => s.id === activeTestSquadId);
+    if (!sq) return setToastMsg('테스트할 NPC 조가 없습니다.');
+    enterAdminTestMode({
+      memberId: `test_admin_${sq.id}`,
+      name: '관리자(NPC테스트)',
+      role: 'npc',
+      npcSquadId: sq.id,
+    });
+    router.push('/npc');
+  }
+
+  async function handleGrantTestItem() {
+    if (!activeTestTeam || !activeTestItemId) return;
+    setTestBusy(true);
+    try {
+      await grantTestItemTx(activeTestTeam.id, activeTestItemId);
+      const it = items[activeTestItemId];
+      setToastMsg(
+        `🎁 [${activeTestTeam.name}] 인벤토리에 ${it?.icon ?? ''} ${it?.name ?? activeTestItemId} +1개 지급 완료!`
+      );
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '테스트 아이템 지급 실패');
+    } finally {
+      setTestBusy(false);
+    }
+  }
+
+  async function handleTestUseItem(item: ItemDoc) {
+    if (!activeTestTeam) return;
+    if (!confirm(`[${activeTestTeam.name}]의 ${item.icon} [${item.name}] 1개를 사용 테스트할까요?`)) {
+      return;
+    }
+    setTestBusy(true);
+    try {
+      const res = await useTeamItemTx({
+        teamId: activeTestTeam.id,
+        item,
+        usedBy: '관리자(테스트)',
+      });
+      setToastMsg(res.message);
+    } catch (err) {
+      setToastMsg(err instanceof Error ? err.message : '아이템 사용 실패');
+    } finally {
+      setTestBusy(false);
+    }
+  }
+
   function exportCsvReport() {
     const header = ['순위', '팀명', '기본점수', '유효조각점수', '세트보너스', '최종총점', '팀MVP'];
     const rows = rankedTeams.map(({ team, score }, idx) => [
@@ -326,11 +427,250 @@ export default function AdminDashboard({
 
   return (
     <div className="space-y-5">
+      {/* 상단 탭 전환: 총괄 운영 / 플레이어·NPC·아이템 테스트 */}
+      <div className="grid grid-cols-2 gap-1.5 rounded-2xl border border-[#E8E2D0] bg-white p-1.5 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setActiveTab('ops')}
+          className={`rounded-xl py-2.5 text-xs font-extrabold transition sm:text-sm ${
+            activeTab === 'ops'
+              ? 'bg-[#3D8E96] text-white shadow'
+              : 'text-[#5F6F75] hover:bg-[#FDFBF5]'
+          }`}
+        >
+          🎛️ 총괄 운영 대시보드
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab('test')}
+          className={`rounded-xl py-2.5 text-xs font-extrabold transition sm:text-sm ${
+            activeTab === 'test'
+              ? 'bg-[#3D8E96] text-white shadow'
+              : 'text-[#5F6F75] hover:bg-[#FDFBF5]'
+          }`}
+        >
+          🧪 플레이어 · NPC · 아이템 테스트
+        </button>
+      </div>
+
       {toastMsg && (
         <div className="rounded-2xl border border-[#84CCD3] bg-[#E4F4F6] px-4 py-3 text-xs font-extrabold text-[#3D8E96]">
           {toastMsg}
         </div>
       )}
+
+      {/* ========================================================= */}
+      {/* 테스트 탭: 플레이어 / NPC 화면 전환 & 아이템 지급·사용 테스트 */}
+      {/* ========================================================= */}
+      {activeTab === 'test' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {/* 1. 플레이어 화면 테스트 */}
+            <div className="rounded-3xl border-2 border-[#84CCD3]/70 bg-white p-5 shadow-sm space-y-3.5">
+              <div>
+                <h2 className="text-base font-extrabold text-[#232F34]">🎮 플레이어 화면 테스트</h2>
+                <p className="text-xs text-[#5F6F75] mt-0.5">
+                  원하는 팀·역할로 실제 플레이어 화면에 들어가 테스트하고, 상단 버튼으로 바로 관리자로 복귀할 수 있습니다.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">테스트할 팀</label>
+                  <select
+                    value={activeTestTeamId}
+                    onChange={(e) => setTestTeamId(e.target.value)}
+                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2 text-xs font-bold"
+                  >
+                    {teams.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">역할</label>
+                  <select
+                    value={testPlayerRole}
+                    onChange={(e) => setTestPlayerRole(e.target.value as 'captain' | 'player')}
+                    className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2 text-xs font-bold"
+                  >
+                    <option value="captain">👑 팀장 (카드 선택 가능)</option>
+                    <option value="player">팀원</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => launchPlayerTest('/play')}
+                  className="rounded-2xl bg-[#3D8E96] py-3 text-xs font-extrabold text-white shadow active:scale-95"
+                >
+                  📷 탐색 화면 열기 →
+                </button>
+                <button
+                  type="button"
+                  onClick={() => launchPlayerTest('/play/inventory')}
+                  className="rounded-2xl border border-[#84CCD3] bg-[#E4F4F6] py-3 text-xs font-extrabold text-[#3D8E96] active:scale-95"
+                >
+                  🎒 인벤토리 · 사용 →
+                </button>
+              </div>
+            </div>
+
+            {/* 2. NPC 진행 콘솔 테스트 */}
+            <div className="rounded-3xl border-2 border-[#E8E2D0] bg-white p-5 shadow-sm space-y-3.5">
+              <div>
+                <h2 className="text-base font-extrabold text-[#232F34]">🧭 NPC 진행 콘솔 테스트</h2>
+                <p className="text-xs text-[#5F6F75] mt-0.5">
+                  선택한 NPC 조로 전환해 수동 미션 부여, 랜덤 보상, 팀별 5분 쿨타임을 직접 테스트해 보세요.
+                </p>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-bold text-[#5F6F75]">테스트할 NPC 조</label>
+                <select
+                  value={activeTestSquadId}
+                  onChange={(e) => setTestNpcSquadId(e.target.value)}
+                  className="w-full rounded-xl border border-[#E8E2D0] bg-[#FDFBF5] px-3 py-2 text-xs font-bold"
+                >
+                  {squads.map((sq) => (
+                    <option key={sq.id} value={sq.id}>
+                      {sq.name} (코드 {sq.qrToken})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={launchNpcTest}
+                className="w-full rounded-2xl bg-[#232F34] py-3 text-xs font-extrabold text-white shadow active:scale-95"
+              >
+                🧭 선택한 NPC 콘솔 열기 →
+              </button>
+            </div>
+          </div>
+
+          {/* 3. 아이템 지급 & 즉시 사용 테스트 패널 */}
+          <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 shadow-sm space-y-4">
+            <div>
+              <h2 className="text-base font-extrabold text-[#232F34]">🎁 아이템 지급 & 사용 테스트</h2>
+              <p className="text-xs text-[#5F6F75] mt-0.5">
+                선택한 팀에 테스트용 아이템을 지급하고, 바로 <strong>사용 / 버프 발동</strong>까지 확인해 볼 수 있습니다.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12 rounded-2xl bg-[#FDFBF5] p-3.5 border border-[#E8E2D0]">
+              <select
+                value={activeTestTeamId}
+                onChange={(e) => setTestTeamId(e.target.value)}
+                className="sm:col-span-4 rounded-xl border border-[#E8E2D0] bg-white px-3 py-2 text-xs font-bold"
+              >
+                {teams.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={activeTestItemId}
+                onChange={(e) => setTestItemId(e.target.value)}
+                className="sm:col-span-5 rounded-xl border border-[#E8E2D0] bg-white px-3 py-2 text-xs font-bold"
+              >
+                {itemList.map((it) => (
+                  <option key={it.id} value={it.id}>
+                    {it.icon} {it.name} ({it.category === 'BUFF' ? '버프' : it.category === 'NORMAL' ? '일반' : '세트 조각'})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={testBusy}
+                onClick={handleGrantTestItem}
+                className="sm:col-span-3 rounded-xl bg-[#3D8E96] py-2 text-xs font-extrabold text-white shadow-sm disabled:opacity-50"
+              >
+                +1개 테스트 지급
+              </button>
+            </div>
+
+            {activeTestTeam && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-extrabold text-[#232F34]">
+                    🎒 [{activeTestTeam.name}] 현재 보유 아이템 & 활성 버프
+                  </span>
+                  <span className="font-bold text-[#3D8E96]">
+                    기본점수 {activeTestTeam.baseScore}점
+                  </span>
+                </div>
+
+                {(activeTestTeam.activeBuffs ?? []).length > 0 && (
+                  <div className="rounded-2xl border border-amber-300 bg-amber-50 p-3 text-xs font-extrabold text-amber-900">
+                    ⚡ 활성화된 버프:{' '}
+                    {activeTestTeam.activeBuffs
+                      .map((b) => `${b.name} (${b.multiplier}배 ×${b.remainingUses}회)`)
+                      .join(', ')}
+                  </div>
+                )}
+
+                {(() => {
+                  const entries = Object.entries(activeTestTeam.inventory ?? {}).filter(
+                    ([, qty]) => qty > 0
+                  );
+                  if (entries.length === 0) {
+                    return (
+                      <p className="rounded-2xl bg-[#FDFBF5] py-5 text-center text-xs text-[#8D9B9F] border border-[#E8E2D0]">
+                        보유 중인 아이템이 없습니다. 위에서 아이템을 +1개 지급해 테스트해 보세요!
+                      </p>
+                    );
+                  }
+                  return (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
+                      {entries.map(([iid, qty]) => {
+                        const it = items[iid];
+                        const usable = it && (it.category === 'NORMAL' || it.category === 'BUFF');
+                        return (
+                          <div
+                            key={iid}
+                            className="flex flex-col justify-between rounded-2xl border border-[#E8E2D0] bg-[#FDFBF5] p-3 text-xs space-y-2"
+                          >
+                            <div>
+                              <div className="flex items-center justify-between">
+                                <span className="text-lg">{it?.icon ?? '🎁'}</span>
+                                <span className="rounded-full bg-[#E4F4F6] px-2 py-0.5 text-[11px] font-extrabold text-[#3D8E96]">
+                                  ×{qty}
+                                </span>
+                              </div>
+                              <p className="mt-1 font-extrabold text-[#232F34]">{it?.name ?? iid}</p>
+                              <p className="text-[10.5px] text-[#5F6F75]">{it?.description}</p>
+                            </div>
+                            {usable && it ? (
+                              <button
+                                type="button"
+                                disabled={testBusy}
+                                onClick={() => handleTestUseItem(it)}
+                                className="w-full rounded-xl bg-[#3D8E96] py-2 text-[11px] font-extrabold text-white shadow-sm active:scale-95 disabled:opacity-50"
+                              >
+                                {it.category === 'BUFF' ? '⚡ 버프 발동 테스트' : '✨ 사용 테스트'}
+                              </button>
+                            ) : (
+                              <span className="rounded-lg bg-white px-2 py-1 text-center text-[10px] font-bold text-[#8D9B9F] border border-[#E8E2D0]">
+                                🧩 세트 수집 조각
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'ops' && (
+        <div className="space-y-5">
 
       {/* 1. 페이즈 & 타이머 제어 */}
       <div className="rounded-3xl border border-[#E8E2D0] bg-white p-5 shadow-sm space-y-4">
@@ -946,7 +1286,17 @@ export default function AdminDashboard({
         </div>
 
         <div className="rounded-3xl border border-[#E8E2D0] bg-white p-4 space-y-2.5">
-          <h3 className="text-sm font-extrabold text-[#232F34]">📜 최근 미션 로그 ({logs.length}건)</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-extrabold text-[#232F34]">📜 최근 미션 로그 ({logs.length}건)</h3>
+            <button
+              type="button"
+              disabled={clearingLogs || logs.length === 0}
+              onClick={handleClearLogs}
+              className="rounded-xl bg-rose-50 px-2.5 py-1 text-[11px] font-extrabold text-rose-600 border border-rose-200 hover:bg-rose-100 disabled:opacity-40"
+            >
+              {clearingLogs ? '초기화 중...' : '🗑️ 로그 초기화'}
+            </button>
+          </div>
           <div className="max-h-60 space-y-1.5 overflow-y-auto">
             {logs.slice(0, 12).map((l) => (
               <div key={l.id} className="rounded-xl bg-[#FDFBF5] px-3 py-2 text-xs">
@@ -961,6 +1311,8 @@ export default function AdminDashboard({
           </div>
         </div>
       </div>
+        </div>
+      )}
     </div>
   );
 }
