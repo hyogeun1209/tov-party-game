@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { collection, doc, getDoc, getDocs } from 'firebase/firestore';
 import { db, ensureFirebaseAuth } from '@/lib/firebase';
 import { getLocalSession, setLocalSession } from '@/lib/session-store';
+import { assignMemberToTeamTx } from '@/lib/transactions';
 import { GameSession, NpcSquadDoc, TeamDoc, UserRole } from '@/types/game';
 
 const SUPER_ADMIN_ID = '0212096227';
@@ -33,6 +34,8 @@ export default function OnboardingPage() {
       tovName: string,
       tovRole: string,
       tovSquad: string,
+      tovTeam: string,
+      tovTeamRole: string,
       loadedSession: GameSession | null,
       loadedTeams: TeamDoc[],
       loadedSquads: NpcSquadDoc[]
@@ -66,6 +69,37 @@ export default function OnboardingPage() {
           npcSquadId: matchedSquad?.id || tovSquad || 'npc_squad_1',
         });
         router.replace('/npc');
+        return true;
+      }
+
+      // 0-C. 기존 TOV 앱 매니저에서 플레이어 팀을 직접 배정받은 경우 자동 팀 동기화 후 입장
+      if (tovTeam && loadedTeams.some((t) => t.id === tovTeam)) {
+        const resolvedRole: 'player' | 'captain' = tovTeamRole === 'captain' ? 'captain' : 'player';
+        const targetTeam = loadedTeams.find((t) => t.id === tovTeam);
+        const alreadyInTarget = targetTeam?.members?.some(
+          (m) => m.memberId === tovId && m.role === resolvedRole
+        );
+        if (!alreadyInTarget) {
+          try {
+            await assignMemberToTeamTx({
+              targetTeamId: tovTeam,
+              allTeamIds: loadedTeams.map((t) => t.id),
+              allSquadIds: loadedSquads.map((s) => s.id),
+              memberId: tovId,
+              name: tovName || '회원',
+              role: resolvedRole,
+            });
+          } catch {
+            // Firestore 동기화 실패 시에도 로컬 세션으로 입장 허용
+          }
+        }
+        setLocalSession({
+          memberId: tovId,
+          name: tovName || '회원',
+          role: resolvedRole,
+          teamId: tovTeam,
+        });
+        router.replace('/play');
         return true;
       }
 
@@ -152,24 +186,32 @@ export default function OnboardingPage() {
       let incomingName = '';
       let incomingRole = '';
       let incomingSquad = '';
+      let incomingTeam = '';
+      let incomingTeamRole = '';
       if (typeof window !== 'undefined') {
         const sp = new URLSearchParams(window.location.search);
         incomingId = (sp.get('tovId') || '').replace(/[^0-9]/g, '');
         incomingName = (sp.get('tovName') || '').trim();
         incomingRole = (sp.get('tovRole') || '').trim();
         incomingSquad = (sp.get('tovSquad') || '').trim();
+        incomingTeam = (sp.get('tovTeam') || '').trim();
+        incomingTeamRole = (sp.get('tovTeamRole') || '').trim();
 
         if (incomingId) {
           window.sessionStorage.setItem('tov_auto_id', incomingId);
           window.sessionStorage.setItem('tov_auto_name', incomingName);
           window.sessionStorage.setItem('tov_auto_role', incomingRole);
           window.sessionStorage.setItem('tov_auto_squad', incomingSquad);
+          window.sessionStorage.setItem('tov_auto_team', incomingTeam);
+          window.sessionStorage.setItem('tov_auto_team_role', incomingTeamRole);
           window.history.replaceState({}, '', '/');
         } else {
           incomingId = window.sessionStorage.getItem('tov_auto_id') || '';
           incomingName = window.sessionStorage.getItem('tov_auto_name') || '';
           incomingRole = window.sessionStorage.getItem('tov_auto_role') || '';
           incomingSquad = window.sessionStorage.getItem('tov_auto_squad') || '';
+          incomingTeam = window.sessionStorage.getItem('tov_auto_team') || '';
+          incomingTeamRole = window.sessionStorage.getItem('tov_auto_team_role') || '';
         }
       }
 
@@ -181,6 +223,8 @@ export default function OnboardingPage() {
           incomingName,
           incomingRole,
           incomingSquad,
+          incomingTeam,
+          incomingTeamRole,
           loadedSession,
           loadedTeams,
           loadedSquads
@@ -365,10 +409,10 @@ export default function OnboardingPage() {
                       {(squads.length > 0
                         ? squads
                         : [
-                            { id: 'npc_squad_1', name: 'NPC 1조' },
-                            { id: 'npc_squad_2', name: 'NPC 2조' },
-                            { id: 'npc_squad_3', name: 'NPC 3조' },
-                            { id: 'npc_squad_4', name: 'NPC 4조' },
+                            { id: 'npc_squad_1', name: '솔로몬의 지혜조' },
+                            { id: 'npc_squad_2', name: '미리암의 리듬조' },
+                            { id: 'npc_squad_3', name: '기드온의 용사조' },
+                            { id: 'npc_squad_4', name: '바나바의 위로조' },
                           ]
                       ).map((sq) => (
                         <option key={sq.id} value={sq.id}>

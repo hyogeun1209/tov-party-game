@@ -225,7 +225,7 @@ export const SEED_CARDS: GameCardDoc[] = [
 export const SEED_NPCS: NpcSquadDoc[] = [
   {
     id: 'npc_squad_1',
-    name: 'NPC 1조 (북쪽 포인트)',
+    name: '솔로몬의 지혜조 (북쪽 포인트)',
     staffNames: ['운영진 A', '운영진 B'],
     qrToken: '1001',
     location: { lat: CHURCH_LAT + 0.00045, lng: CHURCH_LNG, hintText: '교회 북쪽 정문 인근' },
@@ -237,7 +237,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
   },
   {
     id: 'npc_squad_2',
-    name: 'NPC 2조 (동쪽 포인트)',
+    name: '미리암의 리듬조 (동쪽 포인트)',
     staffNames: ['운영진 C', '운영진 D'],
     qrToken: '2002',
     location: { lat: CHURCH_LAT, lng: CHURCH_LNG + 0.00055, hintText: '동쪽 골목 / 공원 입구' },
@@ -249,7 +249,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
   },
   {
     id: 'npc_squad_3',
-    name: 'NPC 3조 (남쪽 포인트)',
+    name: '기드온의 용사조 (남쪽 포인트)',
     staffNames: ['운영진 E', '운영진 F'],
     qrToken: '3003',
     location: { lat: CHURCH_LAT - 0.00045, lng: CHURCH_LNG, hintText: '남쪽 카페 거리 / 1층 로비' },
@@ -261,7 +261,7 @@ export const SEED_NPCS: NpcSquadDoc[] = [
   },
   {
     id: 'npc_squad_4',
-    name: 'NPC 4조 (서쪽 포인트)',
+    name: '바나바의 위로조 (서쪽 포인트)',
     staffNames: ['운영진 G', '운영진 H'],
     qrToken: '4004',
     location: { lat: CHURCH_LAT, lng: CHURCH_LNG - 0.00055, hintText: '서쪽 교육관 / 2층 복도' },
